@@ -76,3 +76,11 @@ pwsh -File ./Scripts/Install-Llamacpp.ps1 -Tag v0.3.0 -Backend CUDA13 -Component
 The installer writes to `Saved/TextGen/Runtimes/Llamacpp/Win64/<backend>/<tag>`. It accepts only the selected official accelerator asset, rejects unsafe archive paths, and retains installed tags. CUDA dependencies are cached independently so routine runtime updates do not download them again.
 
 Packaged Win64 builds require all three verified runtimes for the configured exact tag and stage them as loose NonUFS files beside the game executable. Players receive a ready-to-run CUDA 13, CUDA 12, and Vulkan distribution without a manual runtime installation. Settings UI updates still publish to the writable `Saved` directory, which takes precedence over the shipped copy without modifying the installed game files.
+
+## Execution placement and workload lifetime
+
+`UTextGenSubsystem::UsesLocalGPU(WorldContext)` reports execution placement without a project graphics policy. Managed llama.cpp uses the effective offload placement when Ready and the requested placement before startup. CPU-only placement returns false. External OpenAI-compatible and Kobold profiles declare `bUsesLocalGPU` explicitly; protocol, hostname and loopback addresses do not establish GPU locality. The field defaults to false and persists in the provider profile.
+
+`HasActiveWorkload(WorldContext)` covers generation, pending conversation preparation and outstanding server abort acknowledgement. Resource consumers can retain their budgets until this work drains. A new generation cannot race a pending server abort. These APIs do not reserve GPU memory or configure the host application's texture streaming.
+
+Health checks are owned independently from inference. A replacement health check, an active-profile change and subsystem teardown detach/cancel the previous request. A stale response cannot update the current provider's availability. Runtime automation covers placement persistence, workload states, abort ordering and cancelled health responses.

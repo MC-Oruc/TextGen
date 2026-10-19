@@ -117,6 +117,13 @@ void UTextGenSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 void UTextGenSubsystem::Deinitialize()
 {
     SetInteractiveSessionActive(this, false);
+    CancelHealthCheck();
+    if (ActiveAbortRequest.IsValid())
+    {
+        ActiveAbortRequest->OnProcessRequestComplete().Unbind();
+        ActiveAbortRequest->CancelRequest();
+        ActiveAbortRequest.Reset();
+    }
     CancelConversationPreparation(TEXT("TextGen subsystem deinitialized."));
     InvalidateConversationCommits();
     if (UTextGenLocalServiceSubsystem* Service = GEngine
@@ -126,6 +133,7 @@ void UTextGenSubsystem::Deinitialize()
     }
     if (CurrentGenerationRequest.IsValid())
     {
+        CurrentGenerationRequest->OnProcessRequestComplete().Unbind();
         CurrentGenerationRequest->CancelRequest();
         CurrentGenerationRequest.Reset();
     }
@@ -153,6 +161,11 @@ void UTextGenSubsystem::Deinitialize()
 
 bool UTextGenSubsystem::GenerateTextStreamInternal(const FTextGenGenerationParams& GenerationParams)
 {
+    if (ActiveAbortRequest.IsValid())
+    {
+        LastErrorMessage = TEXT("The previous generation is still being aborted. Wait for abort completion.");
+        return false;
+    }
     if (ActiveProvider == ELLMProvider::Llamacpp)
     {
         const UTextGenLocalServiceSubsystem* Service = GEngine ? GEngine->GetEngineSubsystem<UTextGenLocalServiceSubsystem>() : nullptr;
@@ -617,6 +630,7 @@ bool UTextGenSubsystem::AbortGenerationInternal()
         AbortRequest->SetHeader(TEXT("Content-Type"), TEXT("application/json"));
     }
     AbortRequest->OnProcessRequestComplete().BindUObject(this, &UTextGenSubsystem::OnAbortResponse);
+    ActiveAbortRequest = AbortRequest;
     bool bRequestStarted = AbortRequest->ProcessRequest();
     if (bRequestStarted)
     {
@@ -624,6 +638,7 @@ bool UTextGenSubsystem::AbortGenerationInternal()
     }
     else
     {
+        ActiveAbortRequest.Reset();
         LastErrorMessage = TEXT("Failed to send abort request");
         UE_LOG(LogTextGenAPI, Error, TEXT("%s"), *LastErrorMessage);
     }
@@ -724,8 +739,17 @@ bool UTextGenSubsystem::GetMaxContextLengthInternal()
     return bRequestStarted;
 }
 
+void UTextGenSubsystem::CancelHealthCheck()
+{
+    if (!HealthCheckRequest.IsValid()) return;
+    HealthCheckRequest->OnProcessRequestComplete().Unbind();
+    HealthCheckRequest->CancelRequest();
+    HealthCheckRequest.Reset();
+}
+
 bool UTextGenSubsystem::CheckAPIHealthInternal()
 {
+    CancelHealthCheck();
     if (ActiveProvider == ELLMProvider::Llamacpp)
     {
         const UTextGenLocalServiceSubsystem* Service = GEngine
@@ -746,10 +770,12 @@ bool UTextGenSubsystem::CheckAPIHealthInternal()
     GetActiveProvider()->BuildHealthRequestData(this, Endpoint, Verb);
     TSharedRef<IHttpRequest> Request = CreateRequest(Endpoint, Verb);
     Request->OnProcessRequestComplete().BindUObject(this, &UTextGenSubsystem::OnHealthCheckResponse);
+    HealthCheckRequest = Request;
     bool bRequestStarted = Request->ProcessRequest();
     if (!bRequestStarted)
     {
         LastErrorMessage = TEXT("Failed to start API health check");
+        CancelHealthCheck();
         UE_LOG(LogTextGenAPI, Error, TEXT("%s"), *LastErrorMessage);
         FTextGenOperationResult Result = CreateErrorResult(ETextGenResult::NetworkError, LastErrorMessage);
         OnHealthCheckComplete.Broadcast(Result, false);
@@ -1116,6 +1142,32 @@ ELLMProvider UTextGenSubsystem::GetActiveProviderType(const UObject* WorldContex
         return Subsystem->ActiveProvider;
     }
     return ELLMProvider::KoboldCpp;
+}
+
+bool UTextGenSubsystem::UsesLocalGPU(const UObject* WorldContext)
+{
+    const UTextGenSubsystem* Self = GetTextGenSubsystem(WorldContext);
+    if (!Self) return false;
+    if (Self->ActiveProvider == ELLMProvider::Llamacpp)
+    {
+        if (Self->LlamacppConfig.bManagedDisabled) return false;
+        const UTextGenLocalServiceSubsystem* Service = GEngine
+            ? GEngine->GetEngineSubsystem<UTextGenLocalServiceSubsystem>() : nullptr;
+        return Service && Service->GetState() == ETextGenLocalServiceState::Ready
+            ? Service->GetEffectivePlacement().EffectiveOffloadMode != ETextGenLlamacppOffloadMode::CPUOnly
+            : Self->LlamacppConfig.OffloadMode != ETextGenLlamacppOffloadMode::CPUOnly;
+    }
+    const FTextGenProviderProfile* Profile = Self->GetActiveProfile();
+    if (!Profile) return false;
+    return Self->ActiveProvider == ELLMProvider::OpenAI
+        ? Profile->OpenAI.bUsesLocalGPU : Profile->Kobold.bUsesLocalGPU;
+}
+
+bool UTextGenSubsystem::HasActiveWorkload(const UObject* WorldContext)
+{
+    const UTextGenSubsystem* Self = GetTextGenSubsystem(WorldContext);
+    return Self && (Self->bIsGenerating || Self->ActiveAbortRequest.IsValid()
+        || static_cast<bool>(Self->PendingPreparationCallback));
 }
 
 void UTextGenSubsystem::SetInteractiveSessionActive(const UObject* WorldContext, const bool bActive)

@@ -149,6 +149,10 @@ struct TEXTGEN_API FTextGenOpenAIConfig
 {
     GENERATED_BODY()
 
+    // Explicit execution placement for external endpoints; protocol and URL do not imply locality.
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TextGen|LLM|Execution")
+    bool bUsesLocalGPU = false;
+
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TextGen|LLM|Provider|OpenAI")
     FString BaseURL = TEXT("https://api.openai.com");
 
@@ -163,6 +167,9 @@ USTRUCT(BlueprintType)
 struct TEXTGEN_API FTextGenKoboldConfig
 {
     GENERATED_BODY()
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TextGen|LLM|Execution")
+    bool bUsesLocalGPU = false;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TextGen|LLM|Provider|KoboldCpp")
     FString BaseURL = TEXT("http://localhost:5001");

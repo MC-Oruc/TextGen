@@ -1,6 +1,8 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "Misc/AutomationTest.h"
+#include "HttpModule.h"
+#include "Interfaces/IHttpRequest.h"
 
 #include "Algo/AllOf.h"
 #include "Engine/Engine.h"
@@ -746,6 +748,62 @@ bool FTextGenOpenAIReasoningStreamAutomationTest::RunTest(const FString& Paramet
 		Content, Reasoning, bIsFinal));
 	TestTrue(TEXT("Final delta is marked complete"), bIsFinal);
 	return true;
+}
+
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTextGenExecutionWorkloadTest,
+    "SoC.Editor.TextGen.Runtime.ExecutionWorkload",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FTextGenExecutionWorkloadTest::RunTest(const FString&)
+{
+    FTextGenSaveGameSlotBackupScope SaveBackup(TextGenSettingsTestSlotName, TextGenSettingsTestUserIndex);
+    FTextGenAutomationGameInstanceScope Scope(*this, TEXT("TextGenExecutionWorkload"));
+    UGameInstance* GI = Scope.Get();
+    if (!GI) return false;
+    auto* Subsystem = GI->GetSubsystem<UTextGenSubsystem>();
+    if (!TestNotNull(TEXT("TextGen exists"), Subsystem)) return false;
+    const FString Profile = UTextGenSubsystem::CreateProviderProfile(GI, TEXT("ExecutionTest"), ELLMProvider::OpenAI);
+    UTextGenSubsystem::SetActiveProfile(GI, Profile);
+    bool bFound = false;
+    auto Config = UTextGenSubsystem::GetOpenAIProfileConfig(GI, Profile, bFound);
+    Config.BaseURL = TEXT("http://127.0.0.1:8780");
+    Config.bUsesLocalGPU = false;
+    UTextGenSubsystem::SetOpenAIProfileConfig(GI, Profile, Config);
+    TestFalse(TEXT("Loopback does not imply GPU execution"), UTextGenSubsystem::UsesLocalGPU(GI));
+    Config.bUsesLocalGPU = true;
+    UTextGenSubsystem::SetOpenAIProfileConfig(GI, Profile, Config);
+    TestTrue(TEXT("Execution placement follows the explicit profile contract"), UTextGenSubsystem::UsesLocalGPU(GI));
+    const auto* Saved = Cast<UTextGenSettingsSaveGame>(UGameplayStatics::LoadGameFromSlot(
+        TextGenSettingsTestSlotName, TextGenSettingsTestUserIndex));
+    const auto* SavedProfile = Saved ? Saved->ProfilesById.Find(Profile) : nullptr;
+    TestTrue(TEXT("External execution placement persists with the provider profile"),
+        SavedProfile && SavedProfile->OpenAI.bUsesLocalGPU);
+    TestFalse(TEXT("Idle subsystem has no active workload"), UTextGenSubsystem::HasActiveWorkload(GI));
+    Subsystem->bIsGenerating = true;
+    TestTrue(TEXT("Generation retains resource ownership"), UTextGenSubsystem::HasActiveWorkload(GI));
+    Subsystem->bIsGenerating = false;
+    Subsystem->PendingPreparationCallback = [](bool, const FString&) {};
+    TestTrue(TEXT("Cache preparation retains resource ownership"), UTextGenSubsystem::HasActiveWorkload(GI));
+    Subsystem->PendingPreparationCallback = nullptr;
+    Subsystem->ActiveAbortRequest = FHttpModule::Get().CreateRequest();
+    TestTrue(TEXT("Abort acknowledgement is still active work"), UTextGenSubsystem::HasActiveWorkload(GI));
+    FTextGenGenerationParams Params;
+    Params.Prompt = TEXT("Must not start before abort acknowledgement");
+    TestFalse(TEXT("New inference cannot race an outstanding server abort"), Subsystem->GenerateTextStreamInternal(Params));
+    Subsystem->ActiveAbortRequest.Reset();
+    TestFalse(TEXT("Completing abort releases workload ownership"), UTextGenSubsystem::HasActiveWorkload(GI));
+    const auto HealthRequest = FHttpModule::Get().CreateRequest();
+    Subsystem->HealthCheckRequest = HealthRequest;
+    HealthRequest->OnProcessRequestComplete().BindUObject(Subsystem, &UTextGenSubsystem::OnHealthCheckResponse);
+    Subsystem->CancelHealthCheck();
+    TestFalse(TEXT("Cancelling health detaches the callback before owner teardown"),
+        HealthRequest->OnProcessRequestComplete().IsBound());
+    TestFalse(TEXT("Cancelled health request releases its owner reference"), Subsystem->HealthCheckRequest.IsValid());
+    Subsystem->bIsAPIAvailable = true;
+    Subsystem->OnHealthCheckResponse(HealthRequest, nullptr, false);
+    TestTrue(TEXT("A late cancelled response cannot mutate availability"), Subsystem->bIsAPIAvailable);
+    return true;
 }
 
 #endif

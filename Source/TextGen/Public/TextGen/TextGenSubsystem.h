@@ -181,6 +181,11 @@ public:
     UFUNCTION(BlueprintCallable, BlueprintPure, Category = "TextGen|LLM|Provider", meta = (WorldContext = "WorldContext"))
     static ELLMProvider GetActiveProviderType(const UObject* WorldContext);
 
+    UFUNCTION(BlueprintPure, Category = "TextGen|LLM|Execution", meta = (WorldContext = "WorldContext"))
+    static bool UsesLocalGPU(const UObject* WorldContext);
+
+    static bool HasActiveWorkload(const UObject* WorldContext);
+
     /** Raise managed llama.cpp responsiveness while an interactive conversation UI is active. */
     UFUNCTION(BlueprintCallable, Category = "TextGen|LLM|Conversation", meta = (WorldContext = "WorldContext"))
     static void SetInteractiveSessionActive(const UObject* WorldContext, bool bActive);
@@ -219,11 +224,17 @@ private:
     bool GetVersionInternal();
     bool GetMaxContextLengthInternal();
     bool CheckAPIHealthInternal();
+    void CancelHealthCheck();
     bool ListModelsInternal(ELLMProvider Provider);
     TSharedRef<IHttpRequest> CreateRequestForProvider(ELLMProvider Provider, const FString& Endpoint, const FString& Verb = TEXT("GET"), float TimeoutOverrideSeconds = -1.0f);
 
     // State
     bool bIsGenerating = false;
+    FHttpRequestPtr ActiveAbortRequest;
+    FHttpRequestPtr HealthCheckRequest;
+#if WITH_DEV_AUTOMATION_TESTS
+    friend class FTextGenExecutionWorkloadTest;
+#endif
     bool bIsAPIAvailable = false;
     bool bInteractiveSessionActive = false;
     FString LastErrorMessage;

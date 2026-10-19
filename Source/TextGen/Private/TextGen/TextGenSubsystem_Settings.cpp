@@ -389,6 +389,7 @@ bool UTextGenSubsystem::SetActiveProfileInternal(const FString& ProfileId)
 
 void UTextGenSubsystem::HandleActiveProfileChanged()
 {
+    CancelHealthCheck();
     CancelConversationPreparation(TEXT("Active provider profile changed."));
     InvalidateConversationCommits();
     PreparedCacheKey.Reset();

@@ -454,6 +454,7 @@ void UTextGenSubsystem::OnGenerationStreamResponse(FHttpRequestPtr Request, FHtt
 
 void UTextGenSubsystem::OnAbortResponse(FHttpRequestPtr Request, FHttpResponsePtr Response, bool bWasSuccessful)
 {
+    if (Request == ActiveAbortRequest) ActiveAbortRequest.Reset();
     FTextGenOperationResult Result;
     if (!bWasSuccessful || !Response.IsValid())
     {
@@ -569,6 +570,8 @@ void UTextGenSubsystem::OnMaxContextResponse(FHttpRequestPtr Request, FHttpRespo
 
 void UTextGenSubsystem::OnHealthCheckResponse(FHttpRequestPtr Request, FHttpResponsePtr Response, bool bWasSuccessful)
 {
+    if (Request != HealthCheckRequest) return;
+    HealthCheckRequest.Reset();
     FTextGenOperationResult Result;
     bool bIsAPIHealthy = false;
     if (!bWasSuccessful || !Response.IsValid())
