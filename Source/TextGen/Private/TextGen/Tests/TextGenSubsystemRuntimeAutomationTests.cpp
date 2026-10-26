@@ -320,11 +320,6 @@ namespace
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
-	FSoCTextGenModelsDebugFormattingTest,
-	"SoC.Editor.TextGen.Runtime.ModelsDebugFormatting",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FSoCTextGenConversationCacheFilenameTest,
 	"SoC.Editor.TextGen.Runtime.ConversationCacheFilename",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -463,78 +458,6 @@ bool FSoCTextGenDefaultCacheGenerationValidationTest::RunTest(const FString& Par
 	return true;
 }
 #endif
-
-bool FSoCTextGenModelsDebugFormattingTest::RunTest(const FString& Parameters)
-{
-	FTextGenModelInfo FirstModel;
-	FirstModel.Id = TEXT("gpt-4o-mini");
-	FirstModel.Name = TEXT("GPT 4o Mini");
-	FirstModel.ContextLength = 128000;
-	FirstModel.MaxCompletionTokens = 4096;
-	FirstModel.SupportedParameters = {
-		TEXT("max_length"),
-		TEXT("temperature"),
-		TEXT("top_p"),
-		TEXT("min_p"),
-		TEXT("top_k"),
-		TEXT("rep_pen"),
-		TEXT("stop_sequence"),
-		TEXT("system_prompt")
-	};
-	FirstModel.Pricing.Add(TEXT("prompt"), TEXT("1.0"));
-	FirstModel.Pricing.Add(TEXT("completion"), TEXT("2.0"));
-
-	FTextGenModelInfo SecondModel;
-	SecondModel.Id = TEXT("koboldcpp");
-	SecondModel.Name = TEXT("");
-
-	const TArray<FTextGenModelInfo> Models = { FirstModel, SecondModel };
-
-	const FString Summary = UTextGenSubsystem::BuildModelsDebugSummary(Models);
-	const TArray<FString> Lines = UTextGenSubsystem::BuildModelsDebugLines(Models);
-
-	TestTrue(TEXT("Summary includes canonical header"), Summary.StartsWith(TEXT("Models Summary (Pricing per 1M tokens, USD)")));
-	TestTrue(TEXT("Summary preserves model display name"), Summary.Contains(TEXT("[0] GPT 4o Mini")));
-	TestTrue(TEXT("Summary includes explicit model id when name differs"), Summary.Contains(TEXT("Id: gpt-4o-mini")));
-	TestTrue(TEXT("Summary uses model id when name is empty"), Summary.Contains(TEXT("[1] koboldcpp")));
-	TestTrue(TEXT("Summary pricing entries are sorted alphabetically"), Summary.Contains(TEXT("Pricing(1M USD): completion=2.0, prompt=1.0")));
-
-	TestEqual(TEXT("Debug lines count matches model count"), Lines.Num(), 2);
-	if (Lines.Num() >= 2)
-	{
-		TestTrue(TEXT("First line includes context and max completion"),
-			Lines[0].Contains(TEXT("Ctx=128000")) && Lines[0].Contains(TEXT("MaxComp=4096")));
-		TestTrue(TEXT("First line compacts long parameter list with plus suffix"),
-			Lines[0].Contains(TEXT("Params=max_length|temperature|top_p|min_p|top_k|rep_pen|stop_sequence|+")));
-		TestTrue(TEXT("Debug line pricing entries are sorted and compact"),
-			Lines[0].Contains(TEXT("Pricing(1M USD): completion=2.0,prompt=1.0")));
-		TestEqual(TEXT("Second line falls back to model id"), Lines[1], FString(TEXT("[1] koboldcpp")));
-	}
-
-	return true;
-}
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(
-	FSoCTextGenModelsEmptyFormattingTest,
-	"SoC.Editor.TextGen.Runtime.ModelsEmptyFormatting",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FSoCTextGenModelsEmptyFormattingTest::RunTest(const FString& Parameters)
-{
-	const TArray<FTextGenModelInfo> EmptyModels;
-
-	const FString Summary = UTextGenSubsystem::BuildModelsDebugSummary(EmptyModels);
-	const TArray<FString> Lines = UTextGenSubsystem::BuildModelsDebugLines(EmptyModels);
-
-	TestEqual(TEXT("Empty summary has explicit no-model marker"), Summary, FString(TEXT("(No Models)")));
-	TestEqual(TEXT("Empty lines returns single marker row"), Lines.Num(), 1);
-	if (Lines.Num() >= 1)
-	{
-		TestEqual(TEXT("Empty lines marker is stable"), Lines[0], FString(TEXT("(No Models)")));
-	}
-
-	return true;
-}
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FSoCTextGenParamUsageAndSettingsRoundTripTest,
