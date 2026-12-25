@@ -391,9 +391,11 @@ void UTextGenSubsystem::HandleActiveProfileChanged()
 {
     CancelHealthCheck();
     CancelConversationPreparation(TEXT("Active provider profile changed."));
+    CancelSpeculativeDraftPrefill();
     InvalidateConversationCommits();
     PreparedCacheKey.Reset();
     PreparedModelId.Reset();
+    PreparedCheckpointFilename.Reset();
     PreparedSlotPreference = ETextGenConversationSlotPreference::None;
     bIsAPIAvailable = false;
 

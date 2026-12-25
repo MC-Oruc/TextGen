@@ -215,6 +215,12 @@ public:
     UFUNCTION(BlueprintCallable, Category = "TextGen|LLM|Conversation", meta = (WorldContext = "WorldContext"))
     static bool ArchiveConversationProgress(const UObject* WorldContext, const FString& ProgressCacheKey);
 
+    /** Speculatively prefill the player's draft input (2 words behind) on slot 0 while typing. */
+    static void PrefillUserDraft(const UObject* WorldContext, const FTextGenGenerationParams& DraftParams);
+
+    /** Cancel any in-flight speculative draft prefill and clear draft tracking state. */
+    static void CancelUserDraftPrefill(const UObject* WorldContext);
+
     // Status
     UFUNCTION(BlueprintCallable, Category = "TextGen|LLM|Status", BlueprintPure, meta = (CallInEditor = "true", WorldContext = "WorldContext"))
     static bool IsGenerating(const UObject* WorldContext);
@@ -265,8 +271,17 @@ private:
     FHttpRequestPtr ConversationPreparationRequest;
     FString PreparedCacheKey;
     FString PreparedModelId;
+    FString PreparedCheckpointFilename;
     ETextGenConversationSlotPreference PreparedSlotPreference = ETextGenConversationSlotPreference::None;
     uint64 ConversationPreparationRevision = 0;
+
+    FHttpRequestPtr DraftPrefillRequest;
+    uint64 DraftPrefillRevision = 0;
+    FString DraftTemplateCacheKey;
+    FString DraftTemplatePrefix;
+    FString PrefilledDraftPrefix;
+    FString DesiredDraftPrefix;
+    FTextGenGenerationParams DesiredDraftParams;
 
     struct FPendingConversationCommit
     {
@@ -313,6 +328,12 @@ private:
     void BeginConversationSlotErase(uint64 Revision, const FString& ModelId);
     void CompleteConversationPreparation(uint64 Revision, bool bSuccess, const FString& ErrorMessage);
     void CancelConversationPreparation(const FString& Reason);
+    void PrefillUserDraftInternal(const FTextGenGenerationParams& DraftParams);
+    void CancelSpeculativeDraftPrefill();
+    void AdvanceSpeculativeDraftPrefill();
+    void BeginSpeculativeDraftRollback(uint64 Revision, const FString& ModelId);
+    void BeginSpeculativeDraftTemplate(uint64 Revision, const FString& ModelId);
+    void BeginSpeculativeDraftCompletion(uint64 Revision, const FString& ModelId, const FString& TargetPrefix);
     void CancelActiveStreamDueToTimeout(const FString& Reason);
     void ProcessFinalStreamChunk();
     TArray<FString> ExtractJSONObjects(FString& Buffer);

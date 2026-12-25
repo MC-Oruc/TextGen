@@ -15,6 +15,11 @@
 #include "HAL/FileManager.h"
 #include "HttpModule.h"
 #include "Interfaces/IHttpResponse.h"
+#include "Dom/JsonObject.h"
+#include "Dom/JsonValue.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
+#include "Serialization/JsonWriter.h"
 #include "Misc/Paths.h"
 #include "TextGen/TextGenConversationCache.h"
 #include "TextGen/TextGenLog.h"
@@ -33,6 +38,38 @@ namespace
         default:
             return TEXT("API not available. Please check KoboldCpp server.");
         }
+    }
+
+    /** Returns the prefix trailing 2 whitespace-delimited words behind RawDraft (empty if <= 2 words). */
+    FString ComputeSpeculativeDraftPrefix(const FString& RawDraft)
+    {
+        TArray<int32> WordStarts;
+        bool bInWord = false;
+        for (int32 Index = 0; Index < RawDraft.Len(); ++Index)
+        {
+            const bool bWhitespace = FChar::IsWhitespace(RawDraft[Index]);
+            if (!bWhitespace && !bInWord)
+            {
+                WordStarts.Add(Index);
+                bInWord = true;
+            }
+            else if (bWhitespace)
+            {
+                bInWord = false;
+            }
+        }
+        if (WordStarts.Num() <= 2)
+        {
+            return FString();
+        }
+        return RawDraft.Left(WordStarts[WordStarts.Num() - 2]);
+    }
+
+    FString SerializeDraftJsonObject(const TSharedRef<FJsonObject>& Object)
+    {
+        FString Body;
+        FJsonSerializer::Serialize(Object, TJsonWriterFactory<>::Create(&Body));
+        return Body;
     }
 }
 
@@ -157,6 +194,7 @@ void UTextGenSubsystem::Deinitialize()
         ActiveAbortRequest.Reset();
     }
     CancelConversationPreparation(TEXT("TextGen subsystem deinitialized."));
+    CancelSpeculativeDraftPrefill();
     InvalidateConversationCommits();
     if (UTextGenLocalServiceSubsystem* Service = GEngine
         ? GEngine->GetEngineSubsystem<UTextGenLocalServiceSubsystem>() : nullptr)
@@ -224,6 +262,7 @@ bool UTextGenSubsystem::GenerateTextStreamInternal(const FTextGenGenerationParam
         UE_LOG(LogTextGenAPI, Warning, TEXT("%s"), *LastErrorMessage);
         return false;
     }
+    CancelSpeculativeDraftPrefill();
     // Make a mutable copy so we can apply usage config (disable certain params)
     FTextGenGenerationParams EffectiveParams = GenerationParams;
     FTextGenGenerationSettings EffectiveSettings = ActiveGenerationSettings;
@@ -322,9 +361,11 @@ void UTextGenSubsystem::PrepareConversation(
     FTextGenConversationPreparationCallback&& Callback)
 {
     CancelConversationPreparation(TEXT("Conversation preparation superseded."));
+    CancelSpeculativeDraftPrefill();
     InvalidateConversationCommits();
     PreparedCacheKey.Reset();
     PreparedModelId.Reset();
+    PreparedCheckpointFilename.Reset();
     PreparedSlotPreference = ETextGenConversationSlotPreference::None;
 
     if (ActiveProvider != ELLMProvider::Llamacpp || !ConversationContext.HasCacheRequest())
@@ -375,9 +416,11 @@ void UTextGenSubsystem::HandleLocalServiceStateChanged(const ETextGenLocalServic
 
     if (NewState != ETextGenLocalServiceState::Ready)
     {
+        CancelSpeculativeDraftPrefill();
         InvalidateConversationCommits();
         PreparedCacheKey.Reset();
         PreparedModelId.Reset();
+        PreparedCheckpointFilename.Reset();
         PreparedSlotPreference = ETextGenConversationSlotPreference::None;
     }
     if (!PendingPreparationCallback)
@@ -510,6 +553,7 @@ void UTextGenSubsystem::BeginPendingConversationRestore(const uint64 Revision)
 			UE_LOG(LogTextGenAPI, Log,
 				TEXT("Restored %s conversation cache key='%s' checkpoint='%s'."),
 				*RestoreKind, *RestoreCacheKey, *CheckpointFilename);
+            PreparedCheckpointFilename = CheckpointFilename;
             CompleteConversationPreparation(Revision, true, FString());
         });
     if (!Restore->ProcessRequest())
@@ -538,6 +582,7 @@ void UTextGenSubsystem::BeginConversationSlotErase(const uint64 Revision, const 
             ConversationPreparationRequest.Reset();
             const bool bErased = bSuccess && Response.IsValid()
                 && Response->GetResponseCode() >= 200 && Response->GetResponseCode() < 300;
+            PreparedCheckpointFilename.Reset();
             CompleteConversationPreparation(
                 Revision, bErased,
                 bErased ? FString() : TEXT("llama.cpp conversation slot could not be reset."));
@@ -586,6 +631,294 @@ void UTextGenSubsystem::CancelConversationPreparation(const FString& Reason)
         FTextGenConversationPreparationCallback Callback = MoveTemp(PendingPreparationCallback);
         PendingPreparationContext = FTextGenConversationContext();
         Callback(false, Reason);
+    }
+}
+
+void UTextGenSubsystem::PrefillUserDraft(const UObject* WorldContext, const FTextGenGenerationParams& DraftParams)
+{
+    if (UTextGenSubsystem* Subsystem = GetTextGenSubsystem(WorldContext))
+    {
+        Subsystem->PrefillUserDraftInternal(DraftParams);
+    }
+}
+
+void UTextGenSubsystem::CancelUserDraftPrefill(const UObject* WorldContext)
+{
+    if (UTextGenSubsystem* Subsystem = GetTextGenSubsystem(WorldContext))
+    {
+        Subsystem->CancelSpeculativeDraftPrefill();
+    }
+}
+
+void UTextGenSubsystem::PrefillUserDraftInternal(const FTextGenGenerationParams& DraftParams)
+{
+    if (ActiveProvider != ELLMProvider::Llamacpp
+        || bIsGenerating
+        || ActiveAbortRequest.IsValid()
+        || static_cast<bool>(PendingPreparationCallback))
+    {
+        return;
+    }
+
+    const UTextGenLocalServiceSubsystem* Service = GEngine
+        ? GEngine->GetEngineSubsystem<UTextGenLocalServiceSubsystem>() : nullptr;
+    if (!Service || Service->GetState() != ETextGenLocalServiceState::Ready)
+    {
+        return;
+    }
+    const FString ActiveModelId = Service->GetActiveModelId();
+    if (ActiveModelId.IsEmpty() || !PreparedModelId.Equals(ActiveModelId, ESearchCase::CaseSensitive))
+    {
+        return;
+    }
+    if (DraftParams.ConversationContext.HasCacheRequest()
+        && !PreparedCacheKey.Equals(DraftParams.ConversationContext.GetRequestedCacheKey(), ESearchCase::CaseSensitive))
+    {
+        return;
+    }
+
+    DesiredDraftParams = DraftParams;
+    DesiredDraftPrefix = ComputeSpeculativeDraftPrefix(DraftParams.Prompt);
+    if (DesiredDraftPrefix.Equals(PrefilledDraftPrefix, ESearchCase::CaseSensitive))
+    {
+        return;
+    }
+    if (!DraftPrefillRequest.IsValid())
+    {
+        AdvanceSpeculativeDraftPrefill();
+    }
+}
+
+void UTextGenSubsystem::CancelSpeculativeDraftPrefill()
+{
+    ++DraftPrefillRevision;
+    if (DraftPrefillRequest.IsValid())
+    {
+        DraftPrefillRequest->OnProcessRequestComplete().Unbind();
+        DraftPrefillRequest->CancelRequest();
+        DraftPrefillRequest.Reset();
+    }
+    DraftTemplateCacheKey.Reset();
+    DraftTemplatePrefix.Reset();
+    PrefilledDraftPrefix.Reset();
+    DesiredDraftPrefix.Reset();
+    DesiredDraftParams = FTextGenGenerationParams();
+}
+
+void UTextGenSubsystem::AdvanceSpeculativeDraftPrefill()
+{
+    if (DraftPrefillRequest.IsValid()
+        || ActiveProvider != ELLMProvider::Llamacpp
+        || bIsGenerating
+        || ActiveAbortRequest.IsValid()
+        || static_cast<bool>(PendingPreparationCallback))
+    {
+        return;
+    }
+
+    const UTextGenLocalServiceSubsystem* Service = GEngine
+        ? GEngine->GetEngineSubsystem<UTextGenLocalServiceSubsystem>() : nullptr;
+    const FString ModelId = (Service && Service->GetState() == ETextGenLocalServiceState::Ready)
+        ? Service->GetActiveModelId() : FString();
+    if (ModelId.IsEmpty() || !PreparedModelId.Equals(ModelId, ESearchCase::CaseSensitive))
+    {
+        return;
+    }
+
+    if (DesiredDraftPrefix.Equals(PrefilledDraftPrefix, ESearchCase::CaseSensitive))
+    {
+        return;
+    }
+
+    const uint64 Revision = DraftPrefillRevision;
+    // Player backspaced or edited inside the already-prefilled prefix: restore pre-turn .bin before continuing.
+    if (!PrefilledDraftPrefix.IsEmpty()
+        && !DesiredDraftPrefix.StartsWith(PrefilledDraftPrefix, ESearchCase::CaseSensitive))
+    {
+        BeginSpeculativeDraftRollback(Revision, ModelId);
+        return;
+    }
+
+    if (DesiredDraftPrefix.IsEmpty())
+    {
+        return;
+    }
+
+    const FString ExpectedTemplateKey = FString::Printf(TEXT("%s|%s|%d|%u"),
+        *PreparedCacheKey, *ModelId, DesiredDraftParams.ConversationMessages.Num(),
+        GetTypeHash(DesiredDraftParams.SystemPrompt));
+    if (!DraftTemplateCacheKey.Equals(ExpectedTemplateKey, ESearchCase::CaseSensitive) || DraftTemplatePrefix.IsEmpty())
+    {
+        BeginSpeculativeDraftTemplate(Revision, ModelId);
+        return;
+    }
+
+    BeginSpeculativeDraftCompletion(Revision, ModelId, DesiredDraftPrefix);
+}
+
+void UTextGenSubsystem::BeginSpeculativeDraftRollback(const uint64 Revision, const FString& ModelId)
+{
+    const bool bHasCheckpoint = !PreparedCheckpointFilename.IsEmpty();
+    const FString Endpoint = bHasCheckpoint ? TEXT("/slots/0?action=restore") : TEXT("/slots/0?action=erase");
+    const TSharedRef<FJsonObject> Body = MakeShared<FJsonObject>();
+    Body->SetStringField(TEXT("model"), ModelId);
+    if (bHasCheckpoint)
+    {
+        Body->SetStringField(TEXT("filename"), PreparedCheckpointFilename);
+    }
+
+    const TSharedRef<IHttpRequest> Request = CreateRequest(Endpoint, TEXT("POST"));
+    Request->SetHeader(TEXT("Content-Type"), TEXT("application/json"));
+    Request->SetContentAsString(SerializeDraftJsonObject(Body));
+    DraftPrefillRequest = Request;
+    Request->OnProcessRequestComplete().BindWeakLambda(this,
+        [this, Revision](FHttpRequestPtr, FHttpResponsePtr Response, const bool bSuccess)
+        {
+            DraftPrefillRequest.Reset();
+            if (Revision != DraftPrefillRevision)
+            {
+                return;
+            }
+            if (!bSuccess || !Response.IsValid() || !EHttpResponseCodes::IsOk(Response->GetResponseCode()))
+            {
+                PrefilledDraftPrefix.Reset();
+                return;
+            }
+            PrefilledDraftPrefix.Reset();
+            AdvanceSpeculativeDraftPrefill();
+        });
+    if (!Request->ProcessRequest())
+    {
+        DraftPrefillRequest.Reset();
+        PrefilledDraftPrefix.Reset();
+    }
+}
+
+void UTextGenSubsystem::BeginSpeculativeDraftTemplate(const uint64 Revision, const FString& ModelId)
+{
+    constexpr const TCHAR* DraftBoundaryMarker = TEXT("__TEXTGEN_SPECULATIVE_DRAFT_BOUNDARY__");
+
+    TArray<TSharedPtr<FJsonValue>> Messages;
+    if (ParamUsageConfig.SystemPromptMode == ESystemPromptMode::SendAsSystem && !DesiredDraftParams.SystemPrompt.IsEmpty())
+    {
+        const TSharedRef<FJsonObject> SystemMsg = MakeShared<FJsonObject>();
+        SystemMsg->SetStringField(TEXT("role"), TEXT("system"));
+        SystemMsg->SetStringField(TEXT("content"), DesiredDraftParams.SystemPrompt);
+        Messages.Add(MakeShared<FJsonValueObject>(SystemMsg));
+    }
+    if (ParamUsageConfig.bUseConversationMessages)
+    {
+        for (const FConversationMessage& ConvMsg : DesiredDraftParams.ConversationMessages)
+        {
+            if (ConvMsg.Message.IsEmpty())
+            {
+                continue;
+            }
+            FString RoleStr;
+            switch (ConvMsg.Role)
+            {
+            case EPromptRole::User: RoleStr = TEXT("user"); break;
+            case EPromptRole::Assistant: RoleStr = TEXT("assistant"); break;
+            case EPromptRole::System: RoleStr = TEXT("system"); break;
+            default: continue;
+            }
+            const TSharedRef<FJsonObject> HistMsg = MakeShared<FJsonObject>();
+            HistMsg->SetStringField(TEXT("role"), RoleStr);
+            HistMsg->SetStringField(TEXT("content"), ConvMsg.Message);
+            Messages.Add(MakeShared<FJsonValueObject>(HistMsg));
+        }
+    }
+    const TSharedRef<FJsonObject> UserMsg = MakeShared<FJsonObject>();
+    UserMsg->SetStringField(TEXT("role"), TEXT("user"));
+    const FString MarkerContent = (ParamUsageConfig.SystemPromptMode == ESystemPromptMode::EmbedInFirstUser
+        && !DesiredDraftParams.SystemPrompt.IsEmpty())
+        ? (DesiredDraftParams.SystemPrompt + TEXT("\n\n") + DraftBoundaryMarker)
+        : FString(DraftBoundaryMarker);
+    UserMsg->SetStringField(TEXT("content"), MarkerContent);
+    Messages.Add(MakeShared<FJsonValueObject>(UserMsg));
+
+    const TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+    Root->SetArrayField(TEXT("messages"), Messages);
+    Root->SetStringField(TEXT("model"), ModelId);
+    Root->SetBoolField(TEXT("add_generation_prompt"), false);
+
+    const FString TemplateKey = FString::Printf(TEXT("%s|%s|%d|%u"),
+        *PreparedCacheKey, *ModelId, DesiredDraftParams.ConversationMessages.Num(),
+        GetTypeHash(DesiredDraftParams.SystemPrompt));
+
+    const TSharedRef<IHttpRequest> Request = CreateRequest(TEXT("/apply-template"), TEXT("POST"));
+    Request->SetHeader(TEXT("Content-Type"), TEXT("application/json"));
+    Request->SetContentAsString(SerializeDraftJsonObject(Root));
+    DraftPrefillRequest = Request;
+    Request->OnProcessRequestComplete().BindWeakLambda(this,
+        [this, Revision, TemplateKey, DraftBoundaryMarker](FHttpRequestPtr, FHttpResponsePtr Response, const bool bSuccess)
+        {
+            DraftPrefillRequest.Reset();
+            if (Revision != DraftPrefillRevision)
+            {
+                return;
+            }
+            TSharedPtr<FJsonObject> RootObject;
+            FString Prompt;
+            if (!bSuccess || !Response.IsValid() || !EHttpResponseCodes::IsOk(Response->GetResponseCode())
+                || !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Response->GetContentAsString()), RootObject)
+                || !RootObject.IsValid()
+                || !RootObject->TryGetStringField(TEXT("prompt"), Prompt))
+            {
+                return;
+            }
+            const int32 MarkerIndex = Prompt.Find(DraftBoundaryMarker, ESearchCase::CaseSensitive);
+            if (MarkerIndex == INDEX_NONE)
+            {
+                return;
+            }
+            DraftTemplateCacheKey = TemplateKey;
+            DraftTemplatePrefix = Prompt.Left(MarkerIndex);
+            AdvanceSpeculativeDraftPrefill();
+        });
+    if (!Request->ProcessRequest())
+    {
+        DraftPrefillRequest.Reset();
+    }
+}
+
+void UTextGenSubsystem::BeginSpeculativeDraftCompletion(
+    const uint64 Revision,
+    const FString& ModelId,
+    const FString& TargetPrefix)
+{
+    const TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+    Root->SetStringField(TEXT("prompt"), DraftTemplatePrefix + TargetPrefix);
+    Root->SetNumberField(TEXT("n_predict"), 0);
+    Root->SetNumberField(TEXT("id_slot"), 0);
+    Root->SetBoolField(TEXT("cache_prompt"), true);
+    Root->SetStringField(TEXT("model"), ModelId);
+
+    const TSharedRef<IHttpRequest> Request = CreateRequest(TEXT("/completion"), TEXT("POST"));
+    Request->SetHeader(TEXT("Content-Type"), TEXT("application/json"));
+    Request->SetContentAsString(SerializeDraftJsonObject(Root));
+    DraftPrefillRequest = Request;
+    Request->OnProcessRequestComplete().BindWeakLambda(this,
+        [this, Revision, TargetPrefix](FHttpRequestPtr, FHttpResponsePtr Response, const bool bSuccess)
+        {
+            DraftPrefillRequest.Reset();
+            if (Revision != DraftPrefillRevision)
+            {
+                return;
+            }
+            if (!bSuccess || !Response.IsValid() || !EHttpResponseCodes::IsOk(Response->GetResponseCode()))
+            {
+                return;
+            }
+            PrefilledDraftPrefix = TargetPrefix;
+            if (!DesiredDraftPrefix.Equals(PrefilledDraftPrefix, ESearchCase::CaseSensitive))
+            {
+                AdvanceSpeculativeDraftPrefill();
+            }
+        });
+    if (!Request->ProcessRequest())
+    {
+        DraftPrefillRequest.Reset();
     }
 }
 
@@ -1020,9 +1353,11 @@ bool UTextGenSubsystem::SetLlamacppProfileConfig(const UObject* WorldContext, co
     if (Subsystem->ActiveProfileId == ProfileId)
     {
         Subsystem->CancelConversationPreparation(TEXT("Active llama.cpp profile changed."));
+        Subsystem->CancelSpeculativeDraftPrefill();
         Subsystem->InvalidateConversationCommits();
         Subsystem->PreparedCacheKey.Reset();
         Subsystem->PreparedModelId.Reset();
+        Subsystem->PreparedCheckpointFilename.Reset();
         Subsystem->PreparedSlotPreference = ETextGenConversationSlotPreference::None;
         Subsystem->LlamacppConfig = Config;
         Subsystem->ReconcileManagedService(false);
@@ -1298,9 +1633,11 @@ bool UTextGenSubsystem::UnloadLocalModel(const UObject* WorldContext, FString& O
         OutErrorMessage = TEXT("Managed llama.cpp service is unavailable.");
         return false;
     }
+    Subsystem->CancelSpeculativeDraftPrefill();
     Subsystem->InvalidateConversationCommits();
     Subsystem->PreparedCacheKey.Reset();
     Subsystem->PreparedModelId.Reset();
+    Subsystem->PreparedCheckpointFilename.Reset();
     Subsystem->PreparedSlotPreference = ETextGenConversationSlotPreference::None;
     Subsystem->bIsAPIAvailable = false;
     return Service->UnloadManagedModel(OutErrorMessage);
