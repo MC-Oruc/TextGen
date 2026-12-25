@@ -27,6 +27,10 @@ public:
     UPROPERTY(Config, EditAnywhere, Category = "Packaged Game")
     ETextGenPackagedStartupPolicy PackagedStartupPolicy = ETextGenPackagedStartupPolicy::PrewarmToStandby;
 
+    /** Seconds of inactivity after an interactive session ends before unloading the model into Standby (0 = disabled). */
+    UPROPERTY(Config, EditAnywhere, Category = "Managed Process", meta = (ClampMin = "0.0", ClampMax = "3600.0"))
+    float IdleUnloadTimeoutSeconds = 20.0f;
+
     UPROPERTY(Config, EditAnywhere, Category = "Conversation Cache")
     FString DefaultCacheDirectory = TEXT("Content/TextGen/ConversationCaches");
 };

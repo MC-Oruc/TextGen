@@ -195,6 +195,7 @@ void UTextGenSubsystem::Deinitialize()
     }
     CancelConversationPreparation(TEXT("TextGen subsystem deinitialized."));
     CancelSpeculativeDraftPrefill();
+    CancelIdleUnloadTimer();
     InvalidateConversationCommits();
     if (UTextGenLocalServiceSubsystem* Service = GEngine
         ? GEngine->GetEngineSubsystem<UTextGenLocalServiceSubsystem>() : nullptr)
@@ -263,6 +264,7 @@ bool UTextGenSubsystem::GenerateTextStreamInternal(const FTextGenGenerationParam
         return false;
     }
     CancelSpeculativeDraftPrefill();
+    CancelIdleUnloadTimer();
     // Make a mutable copy so we can apply usage config (disable certain params)
     FTextGenGenerationParams EffectiveParams = GenerationParams;
     FTextGenGenerationSettings EffectiveSettings = ActiveGenerationSettings;
@@ -362,6 +364,7 @@ void UTextGenSubsystem::PrepareConversation(
 {
     CancelConversationPreparation(TEXT("Conversation preparation superseded."));
     CancelSpeculativeDraftPrefill();
+    CancelIdleUnloadTimer();
     InvalidateConversationCommits();
     PreparedCacheKey.Reset();
     PreparedModelId.Reset();
@@ -1540,6 +1543,14 @@ void UTextGenSubsystem::SetInteractiveSessionActive(const UObject* WorldContext,
     }
 
     Subsystem->bInteractiveSessionActive = bActive;
+    if (bActive)
+    {
+        Subsystem->CancelIdleUnloadTimer();
+    }
+    else if (Subsystem->ActiveProvider == ELLMProvider::Llamacpp && !Subsystem->LlamacppConfig.bManagedDisabled)
+    {
+        Subsystem->ScheduleIdleUnloadTimer();
+    }
     if (UTextGenLocalServiceSubsystem* Service = GEngine
         ? GEngine->GetEngineSubsystem<UTextGenLocalServiceSubsystem>() : nullptr)
     {
@@ -1548,6 +1559,50 @@ void UTextGenSubsystem::SetInteractiveSessionActive(const UObject* WorldContext,
             && !Subsystem->LlamacppConfig.bManagedDisabled;
         Service->SetInteractiveWorkloadActive(bUseInteractivePriority);
     }
+}
+
+void UTextGenSubsystem::ScheduleIdleUnloadTimer()
+{
+    CancelIdleUnloadTimer();
+    const float TimeoutSeconds = GetDefault<UTextGenProjectSettings>()->IdleUnloadTimeoutSeconds;
+    if (TimeoutSeconds <= 0.0f)
+    {
+        return;
+    }
+    if (UWorld* World = GetWorld())
+    {
+        World->GetTimerManager().SetTimer(
+            IdleUnloadTimer,
+            this,
+            &UTextGenSubsystem::HandleIdleUnloadTimerElapsed,
+            TimeoutSeconds,
+            false);
+    }
+}
+
+void UTextGenSubsystem::CancelIdleUnloadTimer()
+{
+    if (UWorld* World = GetWorld())
+    {
+        World->GetTimerManager().ClearTimer(IdleUnloadTimer);
+    }
+    IdleUnloadTimer.Invalidate();
+}
+
+void UTextGenSubsystem::HandleIdleUnloadTimerElapsed()
+{
+    IdleUnloadTimer.Invalidate();
+    if (bInteractiveSessionActive || ActiveProvider != ELLMProvider::Llamacpp || LlamacppConfig.bManagedDisabled)
+    {
+        return;
+    }
+    if (HasActiveWorkload(this))
+    {
+        ScheduleIdleUnloadTimer();
+        return;
+    }
+    FString IgnoredError;
+    UnloadLocalModel(this, IgnoredError);
 }
 
 bool UTextGenSubsystem::WarmupLocalModel(const UObject* WorldContext, FString& OutErrorMessage)
@@ -1559,6 +1614,7 @@ bool UTextGenSubsystem::WarmupLocalModel(const UObject* WorldContext, FString& O
         OutErrorMessage = TEXT("Failed to get TextGen Subsystem");
         return false;
     }
+    Subsystem->CancelIdleUnloadTimer();
     Subsystem->EnsureProfilesLoaded();
     if (Subsystem->ActiveProvider != ELLMProvider::Llamacpp)
     {

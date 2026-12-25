@@ -27,6 +27,12 @@ namespace
     const FManagedProcessId ManagedTextGenProcessId(TEXT("TextGen.ManagedLocalServer"));
     constexpr int32 FourGiBClassThresholdMiB = 3840;
 
+    int32 ResolveAutoThreadCount()
+    {
+        const int32 PhysicalCores = FMath::Max(1, FPlatformMisc::NumberOfCores());
+        return PhysicalCores > 2 ? (PhysicalCores - 2) : 1;
+    }
+
     FString BackendDevicePrefix(const ETextGenLlamacppBackend Backend)
     {
         return Backend == ETextGenLlamacppBackend::Vulkan ? TEXT("Vulkan") : TEXT("CUDA");
@@ -290,7 +296,7 @@ bool UTextGenLocalServiceSubsystem::RestartManaged(const FTextGenLlamacppConfig&
     Spec.bHidden = true;
     Spec.bCaptureOutput = true;
     Spec.Priority = bInteractiveWorkloadActive
-        ? EManagedProcessPriority::AboveNormal
+        ? EManagedProcessPriority::Normal
         : EManagedProcessPriority::BelowNormal;
     Spec.MaxRecentOutputLines = 200;
 
@@ -446,7 +452,7 @@ void UTextGenLocalServiceSubsystem::SetInteractiveWorkloadActive(const bool bAct
 
     FString Error;
     const EManagedProcessPriority Priority = bActive
-        ? EManagedProcessPriority::AboveNormal
+        ? EManagedProcessPriority::Normal
         : EManagedProcessPriority::BelowNormal;
     if (!ProcessRuntime->SetPriority(ManagedTextGenProcessId, Priority, Error))
     {
@@ -884,7 +890,7 @@ bool UTextGenLocalServiceSubsystem::PrepareDesiredConfig(const FTextGenLlamacppC
     DesiredConfig.Port = FMath::Clamp(Config.Port, 1, 65535);
     DesiredConfig.Threads = Config.Threads > 0
         ? Config.Threads
-        : FMath::Max(1, FPlatformMisc::NumberOfCores());
+        : ResolveAutoThreadCount();
     DesiredConfig.BatchSize = FMath::Clamp(Config.BatchSize, 1, 8192);
     DesiredConfig.UBatchSize = FMath::Clamp(Config.UBatchSize, 1, DesiredConfig.BatchSize);
     DesiredExecutable = OutExecutable;

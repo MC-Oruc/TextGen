@@ -259,6 +259,7 @@ private:
     TSharedPtr<IHttpRequest> CurrentGenerationRequest;
     FString StreamBuffer;
     FTimerHandle StreamProcessingTimer;
+    FTimerHandle IdleUnloadTimer;
     int32 LastProcessedLength = 0;
     FString UnprocessedStreamBuffer;
     FTextGenGenerationSettings CurrentGenerationSettings;
@@ -330,6 +331,9 @@ private:
     void CancelConversationPreparation(const FString& Reason);
     void PrefillUserDraftInternal(const FTextGenGenerationParams& DraftParams);
     void CancelSpeculativeDraftPrefill();
+    void ScheduleIdleUnloadTimer();
+    void CancelIdleUnloadTimer();
+    void HandleIdleUnloadTimerElapsed();
     void AdvanceSpeculativeDraftPrefill();
     void BeginSpeculativeDraftRollback(uint64 Revision, const FString& ModelId);
     void BeginSpeculativeDraftTemplate(uint64 Revision, const FString& ModelId);
