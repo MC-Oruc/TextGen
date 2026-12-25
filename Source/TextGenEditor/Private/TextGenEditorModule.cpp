@@ -208,6 +208,14 @@ void FTextGenEditorModule::ReconcileManagedLifecycle()
             StopManaged();
         }
         break;
+    case ETextGenManagedLifecycleMode::PrewarmToStandby:
+        if (UTextGenLocalServiceSubsystem* Service = GEngine
+            ? GEngine->GetEngineSubsystem<UTextGenLocalServiceSubsystem>() : nullptr)
+        {
+            FString Error;
+            Service->PrewarmToStandby(GetDefault<UTextGenProjectSettings>()->DevelopmentDefaults, Error);
+        }
+        break;
     case ETextGenManagedLifecycleMode::Manual:
         StopManaged();
         break;

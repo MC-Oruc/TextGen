@@ -32,6 +32,10 @@ public:
     UFUNCTION(BlueprintCallable, Category = "TextGen|Managed Process")
     bool RestartManaged(const FTextGenLlamacppConfig& Config, FString& OutError);
 
+    /** Load the model once at BelowNormal priority to warm shader/OS caches, then automatically unload into Standby. */
+    UFUNCTION(BlueprintCallable, Category = "TextGen|Managed Process")
+    bool PrewarmToStandby(const FTextGenLlamacppConfig& Config, FString& OutError);
+
     /** Unload the active model to reclaim VRAM/RAM while keeping the lightweight router process in Standby. */
     UFUNCTION(BlueprintCallable, Category = "TextGen|Managed Process")
     bool UnloadManagedModel(FString& OutError);
@@ -174,6 +178,7 @@ private:
     uint64 OperationRevision = 0;
     bool bDesiredRunning = false;
     bool bDesiredModelLoaded = false;
+    bool bAutoStandbyAfterLoad = false;
     bool bRouterReady = false;
     bool bModelOperationInFlight = false;
     bool bWaitingForLoad = false;

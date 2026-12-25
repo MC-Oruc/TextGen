@@ -5,6 +5,7 @@
 #include "TextGen/Providers/OpenAIAPI.h"
 #include "TextGen/Providers/LlamacppAPI.h"
 #include "TextGen/TextGenLocalServiceSubsystem.h"
+#include "TextGen/TextGenProjectSettings.h"
 #include "TextGen/Data/TextGenSettingsSave.h"
 
 #include "Engine/World.h"
@@ -126,7 +127,21 @@ void UTextGenSubsystem::Initialize(FSubsystemCollectionBase& Collection)
         Service->OnStateChanged.AddDynamic(this, &UTextGenSubsystem::HandleLocalServiceStateChanged);
     }
 #if !WITH_EDITOR
-    ReconcileManagedService(true);
+    switch (GetDefault<UTextGenProjectSettings>()->PackagedStartupPolicy)
+    {
+    case ETextGenPackagedStartupPolicy::KeepLoaded:
+        ReconcileManagedService(true);
+        break;
+    case ETextGenPackagedStartupPolicy::PrewarmToStandby:
+    {
+        FString IgnoredError;
+        PrewarmLocalModelToStandby(this, IgnoredError);
+        break;
+    }
+    case ETextGenPackagedStartupPolicy::Disabled:
+    default:
+        break;
+    }
 #endif
     TEXTGEN_DEBUG_LOG(Log, TEXT("TextGen subsystem initialized. Provider: %d"), static_cast<int32>(ActiveProvider));
 }
@@ -1227,6 +1242,35 @@ bool UTextGenSubsystem::WarmupLocalModel(const UObject* WorldContext, FString& O
         return false;
     }
     return Service->StartManaged(Subsystem->LlamacppConfig, OutErrorMessage);
+}
+
+bool UTextGenSubsystem::PrewarmLocalModelToStandby(const UObject* WorldContext, FString& OutErrorMessage)
+{
+    OutErrorMessage.Reset();
+    UTextGenSubsystem* Subsystem = GetTextGenSubsystem(WorldContext);
+    if (!Subsystem)
+    {
+        OutErrorMessage = TEXT("Failed to get TextGen Subsystem");
+        return false;
+    }
+    Subsystem->EnsureProfilesLoaded();
+    if (Subsystem->ActiveProvider != ELLMProvider::Llamacpp)
+    {
+        return true;
+    }
+    if (Subsystem->LlamacppConfig.bManagedDisabled)
+    {
+        OutErrorMessage = TEXT("Managed llama.cpp is disabled by the active profile.");
+        return false;
+    }
+    UTextGenLocalServiceSubsystem* Service = GEngine
+        ? GEngine->GetEngineSubsystem<UTextGenLocalServiceSubsystem>() : nullptr;
+    if (!Service)
+    {
+        OutErrorMessage = TEXT("Managed llama.cpp service is unavailable.");
+        return false;
+    }
+    return Service->PrewarmToStandby(Subsystem->LlamacppConfig, OutErrorMessage);
 }
 
 bool UTextGenSubsystem::UnloadLocalModel(const UObject* WorldContext, FString& OutErrorMessage)

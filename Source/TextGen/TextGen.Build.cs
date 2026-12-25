@@ -1,6 +1,7 @@
 using UnrealBuildTool;
 using EpicGames.Core;
 using System;
+using System.Diagnostics;
 using System.IO;
 
 public class TextGen : ModuleRules
@@ -52,18 +53,18 @@ public class TextGen : ModuleRules
 
         string RuntimeRoot = Path.Combine(Target.ProjectFile.Directory.FullName, "Saved", "TextGen", "Runtimes",
             "Llamacpp", "Win64");
+        string PackagedArchiveRoot = Path.Combine(Target.ProjectFile.Directory.FullName, "Saved", "TextGen",
+            "PackagedRuntimes", "Llamacpp", "Win64");
         foreach (string BackendDirectory in new[] { "cuda-13", "cuda-12", "vulkan" })
         {
             string RuntimeDirectory = Path.Combine(RuntimeRoot, BackendDirectory, RuntimeTag);
             ValidateRuntimeInventory(RuntimeDirectory, BackendDirectory, RuntimeTag);
-            foreach (string SourceFile in Directory.GetFiles(RuntimeDirectory, "*", SearchOption.AllDirectories))
-            {
-                string RelativeFile = SourceFile.Substring(RuntimeDirectory.Length)
-                    .TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                string StagedFile = Path.Combine("$(TargetOutputDir)", "TextGen", "Runtimes", "Llamacpp", "Win64",
-                    BackendDirectory, RuntimeTag, RelativeFile);
-                RuntimeDependencies.Add(StagedFile, SourceFile, StagedFileType.NonUFS);
-            }
+            string ArchivePath = EnsureCompressedRuntimeArchive(
+                RuntimeDirectory,
+                Path.Combine(PackagedArchiveRoot, BackendDirectory, RuntimeTag, "runtime.zip"));
+            string StagedFile = Path.Combine("$(TargetOutputDir)", "TextGen", "Runtimes", "Llamacpp", "Win64",
+                BackendDirectory, RuntimeTag, "runtime.zip");
+            RuntimeDependencies.Add(StagedFile, ArchivePath, StagedFileType.NonUFS);
         }
     }
 
@@ -119,5 +120,57 @@ public class TextGen : ModuleRules
         {
             throw new BuildException($"TextGen {BackendDirectory} runtime {RuntimeTag} has incomplete CUDA dependencies: {RuntimeDirectory}");
         }
+    }
+
+    private static string EnsureCompressedRuntimeArchive(string SourceDirectory, string ArchivePath)
+    {
+        DateTime LatestSourceUtc = DateTime.MinValue;
+        foreach (string FilePath in Directory.GetFiles(SourceDirectory, "*", SearchOption.AllDirectories))
+        {
+            DateTime WriteUtc = File.GetLastWriteTimeUtc(FilePath);
+            if (WriteUtc > LatestSourceUtc)
+            {
+                LatestSourceUtc = WriteUtc;
+            }
+        }
+
+        if (File.Exists(ArchivePath) && File.GetLastWriteTimeUtc(ArchivePath) >= LatestSourceUtc)
+        {
+            return ArchivePath;
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(ArchivePath)!);
+        string TempArchive = ArchivePath + ".tmp";
+        if (File.Exists(TempArchive))
+        {
+            File.Delete(TempArchive);
+        }
+
+        string EscapedSource = SourceDirectory.Replace("'", "''");
+        string EscapedDest = TempArchive.Replace("'", "''");
+        string Script =
+            $"Add-Type -AssemblyName System.IO.Compression.FileSystem; " +
+            $"[System.IO.Compression.ZipFile]::CreateFromDirectory('{EscapedSource}', '{EscapedDest}', [System.IO.Compression.CompressionLevel]::SmallestSize, $false)";
+
+        using Process ZipProcess = new Process();
+        ZipProcess.StartInfo = new ProcessStartInfo
+        {
+            FileName = "powershell.exe",
+            Arguments = $"-NoProfile -NonInteractive -Command \"{Script}\"",
+            UseShellExecute = false,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+        ZipProcess.Start();
+        string StdErr = ZipProcess.StandardError.ReadToEnd();
+        ZipProcess.WaitForExit();
+        if (ZipProcess.ExitCode != 0 || !File.Exists(TempArchive))
+        {
+            throw new BuildException(
+                $"TextGen failed to compress packaged runtime '{SourceDirectory}' (exit {ZipProcess.ExitCode}): {StdErr}");
+        }
+
+        File.Move(TempArchive, ArchivePath, true);
+        return ArchivePath;
     }
 }

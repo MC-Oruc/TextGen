@@ -194,6 +194,10 @@ public:
     UFUNCTION(BlueprintCallable, Category = "TextGen|Managed Process", meta = (WorldContext = "WorldContext"))
     static bool WarmupLocalModel(const UObject* WorldContext, FString& OutErrorMessage);
 
+    /** Warm shader/OS caches once at BelowNormal priority and automatically unload into Standby. */
+    UFUNCTION(BlueprintCallable, Category = "TextGen|Managed Process", meta = (WorldContext = "WorldContext"))
+    static bool PrewarmLocalModelToStandby(const UObject* WorldContext, FString& OutErrorMessage);
+
     /** Unload the active managed llama.cpp model into Standby (0 VRAM, ~2 MiB RAM) when idle. */
     UFUNCTION(BlueprintCallable, Category = "TextGen|Managed Process", meta = (WorldContext = "WorldContext"))
     static bool UnloadLocalModel(const UObject* WorldContext, FString& OutErrorMessage);

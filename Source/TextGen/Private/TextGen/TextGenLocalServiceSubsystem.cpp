@@ -166,6 +166,7 @@ void UTextGenLocalServiceSubsystem::Deinitialize()
 #endif
     bDesiredRunning = false;
     bDesiredModelLoaded = false;
+    bAutoStandbyAfterLoad = false;
     ++LifecycleGeneration;
     StopReconcileTicker();
     CancelHttpRequest();
@@ -210,6 +211,7 @@ bool UTextGenLocalServiceSubsystem::StartManaged(const FTextGenLlamacppConfig& C
 
     bDesiredRunning = true;
     bDesiredModelLoaded = true;
+    bAutoStandbyAfterLoad = false;
     ++DesiredRevision;
     ReconcileDesiredState();
     return State != ETextGenLocalServiceState::Failed;
@@ -223,6 +225,7 @@ bool UTextGenLocalServiceSubsystem::StopManaged(FString& OutError)
     ++DesiredRevision;
     bDesiredRunning = false;
     bDesiredModelLoaded = false;
+    bAutoStandbyAfterLoad = false;
     bRouterReady = false;
     bModelOperationInFlight = false;
     bWaitingForLoad = false;
@@ -272,6 +275,7 @@ bool UTextGenLocalServiceSubsystem::RestartManaged(const FTextGenLlamacppConfig&
 
     bDesiredRunning = true;
     bDesiredModelLoaded = true;
+    bAutoStandbyAfterLoad = false;
     ++DesiredRevision;
     ++LifecycleGeneration;
     CancelHttpRequest();
@@ -304,10 +308,36 @@ bool UTextGenLocalServiceSubsystem::RestartManaged(const FTextGenLlamacppConfig&
     return true;
 }
 
+bool UTextGenLocalServiceSubsystem::PrewarmToStandby(const FTextGenLlamacppConfig& Config, FString& OutError)
+{
+    check(IsInGameThread());
+    if (State == ETextGenLocalServiceState::Standby || State == ETextGenLocalServiceState::Ready)
+    {
+        OutError.Reset();
+        return true;
+    }
+    if (!StartManaged(Config, OutError))
+    {
+        return false;
+    }
+    if (!bInteractiveWorkloadActive)
+    {
+        bAutoStandbyAfterLoad = true;
+        if (State == ETextGenLocalServiceState::Ready)
+        {
+            bAutoStandbyAfterLoad = false;
+            FString UnloadError;
+            UnloadManagedModel(UnloadError);
+        }
+    }
+    return true;
+}
+
 bool UTextGenLocalServiceSubsystem::UnloadManagedModel(FString& OutError)
 {
     check(IsInGameThread());
     OutError.Reset();
+    bAutoStandbyAfterLoad = false;
 
     if (State == ETextGenLocalServiceState::Stopped
         || State == ETextGenLocalServiceState::Disabled
@@ -398,6 +428,10 @@ void UTextGenLocalServiceSubsystem::SetInteractiveWorkloadActive(const bool bAct
     }
 
     bInteractiveWorkloadActive = bActive;
+    if (bActive)
+    {
+        bAutoStandbyAfterLoad = false;
+    }
     UProcessRuntimeSubsystem* ProcessRuntime = GEngine ? GEngine->GetEngineSubsystem<UProcessRuntimeSubsystem>() : nullptr;
     if (!ProcessRuntime || !ProcessRuntime->IsOwnedProcess(ManagedTextGenProcessId))
     {
@@ -758,9 +792,18 @@ bool UTextGenLocalServiceSubsystem::ResolveExecutable(const FTextGenLlamacppConf
     ETextGenLlamacppBackend FirstRunnableBackend = Config.Backend;
     for (const ETextGenLlamacppBackend Backend : BuildBackendCandidates(Config.Backend))
     {
-        FString RuntimeDirectory;
-        if (!TextGenLlamacppRuntimePaths::ResolveRuntimeDirectory(OutTag, Backend, RuntimeDirectory))
+        if (!TextGenLlamacppRuntimePaths::IsBackendSupportedByHostDriver(Backend))
         {
+            continue;
+        }
+        FString RuntimeDirectory;
+        FString ExtractError;
+        if (!TextGenLlamacppRuntimePaths::EnsureShippedRuntimeExtracted(OutTag, Backend, RuntimeDirectory, ExtractError))
+        {
+            if (!ExtractError.IsEmpty())
+            {
+                UE_LOG(LogTextGenAPI, Warning, TEXT("%s"), *ExtractError);
+            }
             continue;
         }
         const FString Candidate = FPaths::Combine(RuntimeDirectory, TEXT("llama-server.exe"));
@@ -1421,6 +1464,12 @@ void UTextGenLocalServiceSubsystem::FinishModelOperation(const bool bSuccess, co
     {
         SetState(ETextGenLocalServiceState::Ready);
         StopReconcileTicker();
+        if (bAutoStandbyAfterLoad && !bInteractiveWorkloadActive)
+        {
+            bAutoStandbyAfterLoad = false;
+            FString IgnoredUnloadError;
+            UnloadManagedModel(IgnoredUnloadError);
+        }
     }
     else
     {

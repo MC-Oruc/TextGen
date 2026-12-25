@@ -38,9 +38,18 @@ enum class ELLMProvider : uint8
 UENUM(BlueprintType)
 enum class ETextGenManagedLifecycleMode : uint8
 {
-	EditorSession UMETA(DisplayName = "Editor Session"),
-	PIESession    UMETA(DisplayName = "PIE Session"),
-	Manual        UMETA(DisplayName = "Manual")
+	EditorSession    UMETA(DisplayName = "Editor Session"),
+	PIESession       UMETA(DisplayName = "PIE Session"),
+	PrewarmToStandby UMETA(DisplayName = "Prewarm to Standby"),
+	Manual           UMETA(DisplayName = "Manual")
+};
+
+UENUM(BlueprintType)
+enum class ETextGenPackagedStartupPolicy : uint8
+{
+	Disabled         UMETA(DisplayName = "Disabled (Load on Demand)"),
+	KeepLoaded       UMETA(DisplayName = "Keep Loaded"),
+	PrewarmToStandby UMETA(DisplayName = "Prewarm to Standby")
 };
 
 UENUM(BlueprintType)

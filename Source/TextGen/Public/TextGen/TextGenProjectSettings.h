@@ -22,7 +22,10 @@ public:
     FTextGenLlamacppConfig PackagedDefaults;
 
     UPROPERTY(Config, EditAnywhere, Category = "Development")
-    ETextGenManagedLifecycleMode DefaultEditorLifecycle = ETextGenManagedLifecycleMode::Manual;
+    ETextGenManagedLifecycleMode DefaultEditorLifecycle = ETextGenManagedLifecycleMode::PrewarmToStandby;
+
+    UPROPERTY(Config, EditAnywhere, Category = "Packaged Game")
+    ETextGenPackagedStartupPolicy PackagedStartupPolicy = ETextGenPackagedStartupPolicy::PrewarmToStandby;
 
     UPROPERTY(Config, EditAnywhere, Category = "Conversation Cache")
     FString DefaultCacheDirectory = TEXT("Content/TextGen/ConversationCaches");
