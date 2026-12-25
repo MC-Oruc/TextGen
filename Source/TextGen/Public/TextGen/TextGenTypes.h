@@ -241,6 +241,10 @@ struct TEXTGEN_API FTextGenLlamacppConfig
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TextGen|Provider|llama.cpp")
     ETextGenLlamacppKVCacheType CacheTypeV = ETextGenLlamacppKVCacheType::F16;
 
+    /** Optional GPU cache size in MiB for CPU-offloaded MoE experts (0 = disabled). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TextGen|Provider|llama.cpp", meta = (ClampMin = "0"))
+    int32 MoECacheMiB = 0;
+
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TextGen|Provider|llama.cpp")
     bool bManagedDisabled = false;
 };

@@ -86,6 +86,7 @@ enum class ETextGenLocalServiceState : uint8
 {
 	Disabled,
 	Stopped,
+	Standby,
 	Starting,
 	LoadingModel,
 	Ready,

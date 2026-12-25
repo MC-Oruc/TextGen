@@ -32,6 +32,10 @@ public:
     UFUNCTION(BlueprintCallable, Category = "TextGen|Managed Process")
     bool RestartManaged(const FTextGenLlamacppConfig& Config, FString& OutError);
 
+    /** Unload the active model to reclaim VRAM/RAM while keeping the lightweight router process in Standby. */
+    UFUNCTION(BlueprintCallable, Category = "TextGen|Managed Process")
+    bool UnloadManagedModel(FString& OutError);
+
     UFUNCTION(BlueprintPure, Category = "TextGen|Managed Process")
     ETextGenLocalServiceState GetState() const { return State; }
 
@@ -169,9 +173,9 @@ private:
     uint64 DesiredRevision = 0;
     uint64 OperationRevision = 0;
     bool bDesiredRunning = false;
+    bool bDesiredModelLoaded = false;
     bool bRouterReady = false;
     bool bModelOperationInFlight = false;
-    bool bWaitingForUnload = false;
     bool bWaitingForLoad = false;
     bool bStopping = false;
     bool bInteractiveWorkloadActive = false;

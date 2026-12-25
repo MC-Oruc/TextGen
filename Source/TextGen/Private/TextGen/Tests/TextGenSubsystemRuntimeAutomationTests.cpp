@@ -550,16 +550,26 @@ bool FSoCTextGenParamUsageAndSettingsRoundTripTest::RunTest(const FString& Param
 	bool bFoundDefaultConfig = false;
 	const FTextGenLlamacppConfig DefaultConfig = UTextGenSubsystem::GetLlamacppProfileConfig(GameInstance, DefaultProfileId, bFoundDefaultConfig);
 	TestTrue(TEXT("Project default llama.cpp config exists"), bFoundDefaultConfig);
+	const FTextGenLlamacppConfig& ConfiguredDevelopmentDefaults =
+		GetDefault<UTextGenProjectSettings>()->DevelopmentDefaults;
 	TestEqual(TEXT("Development default uses configured project model"), DefaultConfig.ModelPath,
-		GetDefault<UTextGenProjectSettings>()->DevelopmentDefaults.ModelPath);
-	TestEqual(TEXT("Project default context is 12K"), DefaultConfig.ContextSize, 12288);
-	TestEqual(TEXT("Project default resolves CPU threads automatically"), DefaultConfig.Threads, 0);
-	TestEqual(TEXT("Project default logical batch is performance-oriented"), DefaultConfig.BatchSize, 2048);
-	TestEqual(TEXT("Project default physical batch is performance-oriented"), DefaultConfig.UBatchSize, 512);
-	TestEqual(TEXT("Project default backend is CUDA 13"), DefaultConfig.Backend, ETextGenLlamacppBackend::CUDA13);
-	TestEqual(TEXT("Project default placement is automatic"), DefaultConfig.OffloadMode, ETextGenLlamacppOffloadMode::Auto);
-	TestTrue(TEXT("Project default enables flash attention"), DefaultConfig.bFlashAttention);
-	TestFalse(TEXT("Project default disables continuous batching"), DefaultConfig.bContinuousBatching);
+		ConfiguredDevelopmentDefaults.ModelPath);
+	TestEqual(TEXT("Development default uses configured context"), DefaultConfig.ContextSize,
+		ConfiguredDevelopmentDefaults.ContextSize);
+	TestEqual(TEXT("Development default uses configured threads"), DefaultConfig.Threads,
+		ConfiguredDevelopmentDefaults.Threads);
+	TestEqual(TEXT("Development default uses configured logical batch"), DefaultConfig.BatchSize,
+		ConfiguredDevelopmentDefaults.BatchSize);
+	TestEqual(TEXT("Development default uses configured physical batch"), DefaultConfig.UBatchSize,
+		ConfiguredDevelopmentDefaults.UBatchSize);
+	TestEqual(TEXT("Development default uses configured backend"), DefaultConfig.Backend,
+		ConfiguredDevelopmentDefaults.Backend);
+	TestEqual(TEXT("Development default uses configured placement"), DefaultConfig.OffloadMode,
+		ConfiguredDevelopmentDefaults.OffloadMode);
+	TestEqual(TEXT("Development default uses configured flash attention"), DefaultConfig.bFlashAttention,
+		ConfiguredDevelopmentDefaults.bFlashAttention);
+	TestEqual(TEXT("Development default uses configured continuous batching"), DefaultConfig.bContinuousBatching,
+		ConfiguredDevelopmentDefaults.bContinuousBatching);
 	TestFalse(TEXT("Project default cannot be renamed"), UTextGenSubsystem::RenameProviderProfile(GameInstance, DefaultProfileId, TEXT("Changed")));
 	TestFalse(TEXT("Project default cannot be deleted"), UTextGenSubsystem::DeleteProviderProfile(GameInstance, DefaultProfileId));
 	TestFalse(TEXT("Project default config cannot be changed"), UTextGenSubsystem::SetLlamacppProfileConfig(GameInstance, DefaultProfileId, FTextGenLlamacppConfig()));

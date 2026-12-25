@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$ModelPath,
-    [string]$Tag = "v0.3.0",
+    [string]$Tag = "v1.2.0",
     [ValidateSet("CUDA13", "CUDA12", "Vulkan")]
     [string]$Backend = "CUDA13",
     [int]$StartupTimeoutSeconds = 300
@@ -17,8 +17,8 @@ if (-not (Test-Path -LiteralPath $ModelPath -PathType Leaf)) { throw "GGUF model
 
 $runtimeRoot = Join-Path $PSScriptRoot "..\..\..\Saved\TextGen\Runtimes\Llamacpp\Win64"
 $backendDirectory = switch ($Backend) {
-    "CUDA13" { "cuda-13.3" }
-    "CUDA12" { "cuda-12.4" }
+    "CUDA13" { "cuda-13" }
+    "CUDA12" { "cuda-12" }
     "Vulkan" { "vulkan" }
 }
 $server = Join-Path $runtimeRoot "$backendDirectory\$Tag\llama-server.exe"

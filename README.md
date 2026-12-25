@@ -58,7 +58,7 @@ Install an exact stable or nightly tag. Stable `vX.Y.Z` releases are resolved th
 official `nightly-tag.txt` pointer while the installed runtime keeps the stable tag as its identity:
 
 ```powershell
-pwsh -File ./Scripts/Install-Llamacpp.ps1 -Tag v0.3.0 -Backend CUDA12
+pwsh -File ./Scripts/Install-Llamacpp.ps1 -Tag v1.2.0 -Backend CUDA12
 ```
 
 Install an exact nightly/dev tag through the same API:
@@ -70,7 +70,7 @@ pwsh -File ./Scripts/Install-Llamacpp.ps1 -Tag b10621 -Backend CUDA12
 Update the separately cached CUDA dependency package only when required:
 
 ```powershell
-pwsh -File ./Scripts/Install-Llamacpp.ps1 -Tag v0.3.0 -Backend CUDA13 -Component CudaDependencies
+pwsh -File ./Scripts/Install-Llamacpp.ps1 -Tag v1.2.0 -Backend CUDA13 -Component CudaDependencies
 ```
 
 The installer writes to `Saved/TextGen/Runtimes/Llamacpp/Win64/<backend>/<tag>`. It accepts only the selected official accelerator asset, rejects unsafe archive paths, and retains installed tags. CUDA dependencies are cached independently so routine runtime updates do not download them again.

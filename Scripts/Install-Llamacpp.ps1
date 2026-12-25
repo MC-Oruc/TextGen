@@ -12,8 +12,8 @@ $ErrorActionPreference = "Stop"
 $repository = "ggml-org/llama.cpp"
 $headers = @{ "Accept" = "application/vnd.github+json"; "X-GitHub-Api-Version" = "2022-11-28" }
 $backendDirectory = switch ($Backend) {
-    "CUDA13" { "cuda-13.3" }
-    "CUDA12" { "cuda-12.4" }
+    "CUDA13" { "cuda-13" }
+    "CUDA12" { "cuda-12" }
     "Vulkan" { "vulkan" }
 }
 if ($Backend -eq "Vulkan" -and $Component -eq "CudaDependencies") {
@@ -48,21 +48,41 @@ if ($resolvedTag -match '^v\d+\.\d+\.\d+$') {
         throw "Stable release '$resolvedTag' resolved to an inconsistent binary release."
     }
 }
-$runtimeAssetName = if ($Backend -eq "Vulkan") {
-    "llama-$assetTag-bin-win-vulkan-x64.zip"
-} else {
-    "llama-$assetTag-bin-win-$backendDirectory-x64.zip"
-}
-$dependencyAssetName = if ($Backend -eq "Vulkan") { $null } else { "cudart-llama-bin-win-$backendDirectory-x64.zip" }
-
-function Resolve-ReleaseAsset([string]$Name) {
-    $assetMatches = @($release.assets | Where-Object { $_.name -ceq $Name })
-    if ($assetMatches.Count -ne 1) {
-        throw "Release '$resolvedTag' does not contain exactly one '$Name' asset."
+function Resolve-ReleaseAsset([string]$BackendName, [string]$AssetTag, [bool]$IsCudaDependency) {
+    if (-not $IsCudaDependency -and $BackendName -eq "Vulkan") {
+        $exactName = "llama-$AssetTag-bin-win-vulkan-x64.zip"
+        $assetMatches = @($release.assets | Where-Object { $_.name -ceq $exactName })
+        if ($assetMatches.Count -ne 1) {
+            throw "Release '$resolvedTag' does not contain exactly one '$exactName' asset."
+        }
+        return [pscustomobject]@{
+            Name = $exactName
+            Url = [string]$assetMatches[0].browser_download_url
+        }
+    }
+    $cudaMajor = if ($BackendName -eq "CUDA12") { "12" } else { "13" }
+    $pattern = if ($IsCudaDependency) {
+        "^cudart-llama-bin-win-cuda-$cudaMajor\.(\d+)-x64\.zip$"
+    } else {
+        "^llama-$([regex]::Escape($AssetTag))-bin-win-cuda-$cudaMajor\.(\d+)-x64\.zip$"
+    }
+    $best = $null
+    $bestMinor = -1
+    foreach ($asset in $release.assets) {
+        if ($asset.name -cmatch $pattern) {
+            $minor = [int]$Matches[1]
+            if ($minor -gt $bestMinor) {
+                $bestMinor = $minor
+                $best = $asset
+            }
+        }
+    }
+    if ($null -eq $best) {
+        throw "Release '$resolvedTag' does not contain a matching '$pattern' asset."
     }
     [pscustomobject]@{
-        Name = $Name
-        Url = [string]$assetMatches[0].browser_download_url
+        Name = [string]$best.name
+        Url = [string]$best.browser_download_url
     }
 }
 
@@ -91,7 +111,7 @@ $root = [System.IO.Path]::GetFullPath($InstallRoot)
 $target = Join-Path (Join-Path $root $backendDirectory) $resolvedTag
 $dependencyCache = Join-Path (Join-Path $root "_Dependencies") $backendDirectory
 [System.IO.Directory]::CreateDirectory($root) | Out-Null
-$runtimeAsset = if ($Component -eq "Runtime") { Resolve-ReleaseAsset $runtimeAssetName } else { $null }
+$runtimeAsset = if ($Component -eq "Runtime") { Resolve-ReleaseAsset $Backend $assetTag $false } else { $null }
 if ($Component -eq "Runtime" -and (Test-Path -LiteralPath $target)) {
     Write-Host "llama.cpp $resolvedTag ($backendDirectory) is already installed at $target"
     exit 0
@@ -99,7 +119,7 @@ if ($Component -eq "Runtime" -and (Test-Path -LiteralPath $target)) {
 $staging = Join-Path $root (".staging-{0}-{1}-{2}" -f $backendDirectory, $resolvedTag, [guid]::NewGuid().ToString('N'))
 [System.IO.Directory]::CreateDirectory($staging) | Out-Null
 
-$dependencyAsset = if ($dependencyAssetName) { Resolve-ReleaseAsset $dependencyAssetName } else { $null }
+$dependencyAsset = if ($Backend -ne "Vulkan") { Resolve-ReleaseAsset $Backend $assetTag $true } else { $null }
 if ($Component -eq "CudaDependencies") {
     $dependencyArchive = Join-Path $staging $dependencyAsset.Name
     $dependencyExtract = Join-Path $staging "dependency"

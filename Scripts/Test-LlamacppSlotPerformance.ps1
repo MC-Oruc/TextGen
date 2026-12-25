@@ -48,10 +48,10 @@ $ModelPath = [System.IO.Path]::GetFullPath($ModelPath)
 if (-not (Test-Path -LiteralPath $ModelPath -PathType Leaf)) { throw "GGUF model not found: $ModelPath" }
 
 $runtimeRoot = Join-Path $PSScriptRoot "..\..\..\Saved\TextGen\Runtimes\Llamacpp\Win64"
-if ([string]::IsNullOrWhiteSpace($Tag)) { $Tag = "v0.3.0" }
+if ([string]::IsNullOrWhiteSpace($Tag)) { $Tag = "v1.2.0" }
 $backendDirectory = switch ($Backend) {
-    "CUDA13" { "cuda-13.3" }
-    "CUDA12" { "cuda-12.4" }
+    "CUDA13" { "cuda-13" }
+    "CUDA12" { "cuda-12" }
     "Vulkan" { "vulkan" }
 }
 $server = Join-Path $runtimeRoot "$backendDirectory\$Tag\llama-server.exe"

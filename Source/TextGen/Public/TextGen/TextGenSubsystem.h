@@ -190,6 +190,14 @@ public:
     UFUNCTION(BlueprintCallable, Category = "TextGen|LLM|Conversation", meta = (WorldContext = "WorldContext"))
     static void SetInteractiveSessionActive(const UObject* WorldContext, bool bActive);
 
+    /** Proactively start/load the active managed llama.cpp model (e.g. when approaching an NPC). */
+    UFUNCTION(BlueprintCallable, Category = "TextGen|Managed Process", meta = (WorldContext = "WorldContext"))
+    static bool WarmupLocalModel(const UObject* WorldContext, FString& OutErrorMessage);
+
+    /** Unload the active managed llama.cpp model into Standby (0 VRAM, ~2 MiB RAM) when idle. */
+    UFUNCTION(BlueprintCallable, Category = "TextGen|Managed Process", meta = (WorldContext = "WorldContext"))
+    static bool UnloadLocalModel(const UObject* WorldContext, FString& OutErrorMessage);
+
     void PrepareConversation(
         const FTextGenConversationContext& ConversationContext,
         FTextGenConversationPreparationCallback&& Callback);

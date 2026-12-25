@@ -52,7 +52,7 @@ public class TextGen : ModuleRules
 
         string RuntimeRoot = Path.Combine(Target.ProjectFile.Directory.FullName, "Saved", "TextGen", "Runtimes",
             "Llamacpp", "Win64");
-        foreach (string BackendDirectory in new[] { "cuda-13.3", "cuda-12.4", "vulkan" })
+        foreach (string BackendDirectory in new[] { "cuda-13", "cuda-12", "vulkan" })
         {
             string RuntimeDirectory = Path.Combine(RuntimeRoot, BackendDirectory, RuntimeTag);
             ValidateRuntimeInventory(RuntimeDirectory, BackendDirectory, RuntimeTag);

@@ -36,20 +36,102 @@ namespace
             && !Normalized.Contains(TEXT("/../"));
     }
 
-    FString RuntimeAssetName(const FString& Tag, const ETextGenLlamacppBackend Backend)
+    bool TryParseMinorVersionAsset(
+        const FString& AssetName,
+        const FString& Prefix,
+        const FString& Suffix,
+        int32& OutMinorVersion)
+    {
+        if (!AssetName.StartsWith(Prefix, ESearchCase::CaseSensitive)
+            || !AssetName.EndsWith(Suffix, ESearchCase::CaseSensitive))
+        {
+            return false;
+        }
+        const FString MinorText = AssetName.Mid(Prefix.Len(), AssetName.Len() - Prefix.Len() - Suffix.Len());
+        if (MinorText.IsEmpty() || !MinorText.IsNumeric())
+        {
+            return false;
+        }
+        OutMinorVersion = FCString::Atoi(*MinorText);
+        return true;
+    }
+
+    FString RuntimeAssetPrefix(const FString& Tag, const ETextGenLlamacppBackend Backend)
     {
         if (Backend == ETextGenLlamacppBackend::Vulkan)
         {
             return FString::Printf(TEXT("llama-%s-bin-win-vulkan-x64.zip"), *Tag);
         }
-        return FString::Printf(TEXT("llama-%s-bin-win-%s-x64.zip"), *Tag,
+        return FString::Printf(TEXT("llama-%s-bin-win-%s."), *Tag,
             *TextGenLlamacppRuntimePaths::GetBackendDirectoryName(Backend));
     }
 
-    FString CudaDependencyAssetName(const ETextGenLlamacppBackend Backend)
+    FString CudaDependencyAssetPrefix(const ETextGenLlamacppBackend Backend)
     {
-        return FString::Printf(TEXT("cudart-llama-bin-win-%s-x64.zip"),
+        return FString::Printf(TEXT("cudart-llama-bin-win-%s."),
             *TextGenLlamacppRuntimePaths::GetBackendDirectoryName(Backend));
+    }
+
+    bool ResolveReleaseAsset(
+        const TArray<TSharedPtr<FJsonValue>>& Assets,
+        const FString& Tag,
+        const ETextGenLlamacppBackend Backend,
+        const bool bCudaDependency,
+        FString& OutName,
+        FString& OutURL,
+        int64& OutSize)
+    {
+        OutName.Reset();
+        OutURL.Reset();
+        OutSize = 0;
+
+        const bool bExactMatch = !bCudaDependency && Backend == ETextGenLlamacppBackend::Vulkan;
+        const FString Prefix = bCudaDependency
+            ? CudaDependencyAssetPrefix(Backend)
+            : RuntimeAssetPrefix(Tag, Backend);
+        const FString Suffix = TEXT("-x64.zip");
+
+        int32 BestMinor = INDEX_NONE;
+        for (const TSharedPtr<FJsonValue>& Value : Assets)
+        {
+            const TSharedPtr<FJsonObject> Asset = Value.IsValid() ? Value->AsObject() : nullptr;
+            FString Name;
+            FString URL;
+            if (!Asset.IsValid()
+                || !Asset->TryGetStringField(TEXT("name"), Name)
+                || !Asset->TryGetStringField(TEXT("browser_download_url"), URL))
+            {
+                continue;
+            }
+
+            if (bExactMatch)
+            {
+                if (Name != Prefix)
+                {
+                    continue;
+                }
+            }
+            else
+            {
+                int32 Minor = 0;
+                if (!TryParseMinorVersionAsset(Name, Prefix, Suffix, Minor) || Minor <= BestMinor)
+                {
+                    continue;
+                }
+                BestMinor = Minor;
+            }
+
+            double Size = 0;
+            Asset->TryGetNumberField(TEXT("size"), Size);
+            OutName = Name;
+            OutURL = URL;
+            OutSize = static_cast<int64>(Size);
+            if (bExactMatch)
+            {
+                return true;
+            }
+        }
+        return !OutURL.IsEmpty();
     }
 }
 
@@ -293,47 +375,35 @@ void UTextGenRuntimeInstallerSubsystem::HandleReleaseResponse(FHttpRequestPtr, F
         return;
     }
 
-    const FString ExpectedRuntimeName = RuntimeAssetName(
-        PendingAssetTag.IsEmpty() ? PendingTag : PendingAssetTag, PendingBackend);
-    const FString ExpectedDependencyName = PendingBackend == ETextGenLlamacppBackend::Vulkan
-        ? FString() : CudaDependencyAssetName(PendingBackend);
-    TArray<FString> ExpectedNames;
+    const FString EffectiveAssetTag = PendingAssetTag.IsEmpty() ? PendingTag : PendingAssetTag;
+    TArray<bool> RequestedDependencyFlags;
     if (PendingComponent == ETextGenLlamacppInstallComponent::CudaDependencies)
     {
-        ExpectedNames.Add(ExpectedDependencyName);
+        RequestedDependencyFlags.Add(true);
     }
     else
     {
         if (PendingBackend != ETextGenLlamacppBackend::Vulkan
             && !AreCudaDependenciesInstalled(PendingBackend))
         {
-            ExpectedNames.Add(ExpectedDependencyName);
+            RequestedDependencyFlags.Add(true);
         }
-        ExpectedNames.Add(ExpectedRuntimeName);
+        RequestedDependencyFlags.Add(false);
     }
 
-    for (const FString& ExpectedName : ExpectedNames)
+    for (const bool bIsCudaDependency : RequestedDependencyFlags)
     {
         FPendingAsset PendingAsset;
-        PendingAsset.Name = ExpectedName;
-        PendingAsset.bCudaDependency = ExpectedName == ExpectedDependencyName;
-        for (const TSharedPtr<FJsonValue>& Value : *Assets)
+        PendingAsset.bCudaDependency = bIsCudaDependency;
+        if (!ResolveReleaseAsset(*Assets, EffectiveAssetTag, PendingBackend, bIsCudaDependency,
+                PendingAsset.Name, PendingAsset.URL, PendingAsset.Size))
         {
-            const TSharedPtr<FJsonObject> Asset = Value.IsValid() ? Value->AsObject() : nullptr;
-            FString Name;
-            if (!Asset.IsValid() || !Asset->TryGetStringField(TEXT("name"), Name) || Name != ExpectedName
-                || !Asset->TryGetStringField(TEXT("browser_download_url"), PendingAsset.URL))
-            {
-                continue;
-            }
-            double Size = 0;
-            Asset->TryGetNumberField(TEXT("size"), Size);
-            PendingAsset.Size = static_cast<int64>(Size);
-            break;
-        }
-        if (PendingAsset.URL.IsEmpty())
-        {
-            Finish(false, FString::Printf(TEXT("Required official llama.cpp asset '%s' is missing."), *ExpectedName));
+            const FString ExpectedPattern = bIsCudaDependency
+                ? CudaDependencyAssetPrefix(PendingBackend) + TEXT("*-x64.zip")
+                : (PendingBackend == ETextGenLlamacppBackend::Vulkan
+                    ? RuntimeAssetPrefix(EffectiveAssetTag, PendingBackend)
+                    : RuntimeAssetPrefix(EffectiveAssetTag, PendingBackend) + TEXT("*-x64.zip"));
+            Finish(false, FString::Printf(TEXT("Required official llama.cpp asset '%s' is missing."), *ExpectedPattern));
             return;
         }
         PendingAssets.Add(MoveTemp(PendingAsset));

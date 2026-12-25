@@ -344,13 +344,16 @@ void UTextGenSubsystem::ProcessStreamChunks()
         ProcessStreamData(NewData);
     }
 
-    if (RequestTimeout > 0.0f && LastStreamActivityTimeSeconds > 0.0)
+    const float EffectiveTimeout = (ActiveProvider == ELLMProvider::Llamacpp)
+        ? LlamacppConfig.RequestTimeout
+        : RequestTimeout;
+    if (EffectiveTimeout > 0.0f && LastStreamActivityTimeSeconds > 0.0)
     {
         const double IdleForSeconds = NowSeconds - LastStreamActivityTimeSeconds;
-        if (IdleForSeconds >= static_cast<double>(RequestTimeout))
+        if (IdleForSeconds >= static_cast<double>(EffectiveTimeout))
         {
             CancelActiveStreamDueToTimeout(
-                FString::Printf(TEXT("Streaming idle timeout after %.2fs (no data received)"), RequestTimeout));
+                FString::Printf(TEXT("Streaming idle timeout after %.2fs (no data received)"), EffectiveTimeout));
         }
     }
 }

@@ -126,6 +126,7 @@ namespace
             && A.ReasoningBudgetTokens == B.ReasoningBudgetTokens
             && A.CacheTypeK == B.CacheTypeK
             && A.CacheTypeV == B.CacheTypeV
+            && A.MoECacheMiB == B.MoECacheMiB
             && A.Backend == B.Backend
             && A.OffloadMode == B.OffloadMode;
     }
@@ -164,6 +165,7 @@ void UTextGenLocalServiceSubsystem::Deinitialize()
     CancelDefaultConversationCacheGeneration();
 #endif
     bDesiredRunning = false;
+    bDesiredModelLoaded = false;
     ++LifecycleGeneration;
     StopReconcileTicker();
     CancelHttpRequest();
@@ -207,6 +209,7 @@ bool UTextGenLocalServiceSubsystem::StartManaged(const FTextGenLlamacppConfig& C
     }
 
     bDesiredRunning = true;
+    bDesiredModelLoaded = true;
     ++DesiredRevision;
     ReconcileDesiredState();
     return State != ETextGenLocalServiceState::Failed;
@@ -219,10 +222,10 @@ bool UTextGenLocalServiceSubsystem::StopManaged(FString& OutError)
     ++LifecycleGeneration;
     ++DesiredRevision;
     bDesiredRunning = false;
+    bDesiredModelLoaded = false;
     bRouterReady = false;
     bModelOperationInFlight = false;
     bWaitingForLoad = false;
-    bWaitingForUnload = false;
     ActiveModelId.Reset();
     CancelHttpRequest();
     StopReconcileTicker();
@@ -268,6 +271,7 @@ bool UTextGenLocalServiceSubsystem::RestartManaged(const FTextGenLlamacppConfig&
     }
 
     bDesiredRunning = true;
+    bDesiredModelLoaded = true;
     ++DesiredRevision;
     ++LifecycleGeneration;
     CancelHttpRequest();
@@ -297,6 +301,91 @@ bool UTextGenLocalServiceSubsystem::RestartManaged(const FTextGenLlamacppConfig&
         return false;
     }
     StartReconcileTicker();
+    return true;
+}
+
+bool UTextGenLocalServiceSubsystem::UnloadManagedModel(FString& OutError)
+{
+    check(IsInGameThread());
+    OutError.Reset();
+
+    if (State == ETextGenLocalServiceState::Stopped
+        || State == ETextGenLocalServiceState::Disabled
+        || State == ETextGenLocalServiceState::Standby)
+    {
+        bDesiredModelLoaded = false;
+        return true;
+    }
+
+    UProcessRuntimeSubsystem* ProcessRuntime = GEngine ? GEngine->GetEngineSubsystem<UProcessRuntimeSubsystem>() : nullptr;
+    FManagedProcessStatus ProcessStatus;
+    const bool bProcessActive = ProcessRuntime
+        && ProcessRuntime->GetStatus(ManagedTextGenProcessId, ProcessStatus)
+        && ProcessStatus.IsActive();
+    if (!bProcessActive || !bRouterReady)
+    {
+        return StopManaged(OutError);
+    }
+
+    bDesiredRunning = true;
+    bDesiredModelLoaded = false;
+    ++DesiredRevision;
+    CancelHttpRequest();
+    StopReconcileTicker();
+    bWaitingForLoad = false;
+
+    const FString ModelToUnload = !ActiveModelId.IsEmpty() ? ActiveModelId : OperationModelId;
+    if (ModelToUnload.IsEmpty())
+    {
+        bModelOperationInFlight = false;
+        SetState(ETextGenLocalServiceState::Standby);
+        return true;
+    }
+
+    const uint64 Generation = LifecycleGeneration;
+    const uint64 Revision = DesiredRevision;
+    OperationRevision = Revision;
+    bModelOperationInFlight = true;
+
+    ActiveHttpRequest = FHttpModule::Get().CreateRequest();
+    ActiveHttpRequest->SetURL(EffectiveBaseURL + TEXT("/models/unload?wait=1"));
+    ActiveHttpRequest->SetVerb(TEXT("POST"));
+    ActiveHttpRequest->SetHeader(TEXT("Content-Type"), TEXT("application/json"));
+    ActiveHttpRequest->SetContentAsString(FString::Printf(
+        TEXT("{\"model\":\"%s\"}"), *ModelToUnload.ReplaceCharWithEscapedChar()));
+    ActiveHttpRequest->OnProcessRequestComplete().BindWeakLambda(this,
+        [this, Generation, Revision](FHttpRequestPtr, FHttpResponsePtr Response, const bool bSuccess)
+        {
+            ActiveHttpRequest.Reset();
+            if (Generation != LifecycleGeneration || Revision != OperationRevision)
+            {
+                return;
+            }
+            bModelOperationInFlight = false;
+            ActiveModelId.Reset();
+            OperationModelId.Reset();
+            if (!bSuccess || !Response.IsValid() || !EHttpResponseCodes::IsOk(Response->GetResponseCode()))
+            {
+                SetState(ETextGenLocalServiceState::Unhealthy, TEXT("llama.cpp standby model unload failed."));
+                return;
+            }
+            if (bDesiredModelLoaded)
+            {
+                ReconcileDesiredState();
+            }
+            else
+            {
+                SetState(ETextGenLocalServiceState::Standby);
+            }
+        });
+    if (!ActiveHttpRequest->ProcessRequest())
+    {
+        ActiveHttpRequest.Reset();
+        bModelOperationInFlight = false;
+        OutError = TEXT("llama.cpp standby model unload request could not start.");
+        SetState(ETextGenLocalServiceState::Unhealthy, OutError);
+        return false;
+    }
     return true;
 }
 
@@ -412,7 +501,8 @@ void UTextGenLocalServiceSubsystem::HandleDefaultCacheServiceState(const ETextGe
     const bool bTerminal = NewState == ETextGenLocalServiceState::Failed
         || NewState == ETextGenLocalServiceState::Disabled
         || NewState == ETextGenLocalServiceState::Unhealthy
-        || NewState == ETextGenLocalServiceState::Stopped;
+        || NewState == ETextGenLocalServiceState::Stopped
+        || NewState == ETextGenLocalServiceState::Standby;
     if (bTerminal)
     {
         CompleteDefaultCacheGeneration(
@@ -814,10 +904,18 @@ bool UTextGenLocalServiceSubsystem::PublishModelPreset(const FTextGenLlamacppCon
         break;
     }
     Lines.Add(Config.bMMap ? TEXT("load-mode = mmap") : TEXT("load-mode = none"));
+    Lines.Add(TEXT("fit = off"));
     Lines.Add(Config.bFlashAttention ? TEXT("flash-attn = on") : TEXT("flash-attn = off"));
     Lines.Add(FString::Printf(TEXT("cache-type-k = %s"), *CacheTypeToPresetValue(Config.CacheTypeK)));
     Lines.Add(FString::Printf(TEXT("cache-type-v = %s"), *CacheTypeToPresetValue(Config.CacheTypeV)));
-    Lines.Add(TEXT("swa-full = true"));
+    if (Config.MoECacheMiB > 0
+        && (Placement.EffectiveOffloadMode == ETextGenLlamacppOffloadMode::DenseSharedGPU
+            || Placement.EffectiveOffloadMode == ETextGenLlamacppOffloadMode::DenseOnlyGPU))
+    {
+        Lines.Add(FString::Printf(TEXT("moe-cache-mib = %d"), Config.MoECacheMiB));
+    }
+    Lines.Add(TEXT("cache-ram = 0"));
+    Lines.Add(TEXT("ctx-checkpoints = 0"));
     Lines.Add(Config.bEnableReasoning ? TEXT("reasoning = on") : TEXT("reasoning = off"));
     Lines.Add(FString::Printf(TEXT("reasoning-budget = %d"),
         Config.bEnableReasoning ? FMath::Clamp(Config.ReasoningBudgetTokens, 128, 4096) : 0));
@@ -922,7 +1020,6 @@ bool UTextGenLocalServiceSubsystem::TryApplyMandatoryFallback(const FString& Fai
     CancelHttpRequest();
     bModelOperationInFlight = false;
     bWaitingForLoad = false;
-    bWaitingForUnload = false;
     ActiveModelId.Reset();
     ++DesiredRevision;
     SetState(ETextGenLocalServiceState::Unhealthy, Failure);
@@ -940,7 +1037,7 @@ FString UTextGenLocalServiceSubsystem::BuildRouterArguments(const FString& InPre
     Args.Add(TEXT("--no-models-autoload"));
     Args.Add(TEXT("--slots"));
     Args.Add(FString::Printf(TEXT("--slot-save-path %s"), *QuoteArgument(InSlotPath)));
-    Args.Add(TEXT("--no-webui"));
+    Args.Add(TEXT("--no-ui"));
     Args.Add(TEXT("--offline"));
     return FString::Join(Args, TEXT(" "));
 }
@@ -1027,6 +1124,16 @@ void UTextGenLocalServiceSubsystem::ReconcileDesiredState()
         return;
     }
 
+    if (!bDesiredModelLoaded)
+    {
+        if (ActiveModelId.IsEmpty())
+        {
+            SetState(ETextGenLocalServiceState::Standby);
+            StopReconcileTicker();
+        }
+        return;
+    }
+
     if (ActiveModelId.Equals(DesiredModelId, ESearchCase::CaseSensitive)
         && HasEquivalentModelConfig(ActiveConfig, DesiredConfig))
     {
@@ -1081,7 +1188,7 @@ bool UTextGenLocalServiceSubsystem::TickReconcile(float)
         {
             RequestRouterHealth(LifecycleGeneration);
         }
-        else if (bWaitingForUnload || bWaitingForLoad)
+        else if (bWaitingForLoad)
         {
             RequestModelStatus(LifecycleGeneration, OperationRevision);
         }
@@ -1144,7 +1251,7 @@ void UTextGenLocalServiceSubsystem::RequestRouterHealth(const uint64 Generation)
 void UTextGenLocalServiceSubsystem::RequestModelUnload(const uint64 Generation, const uint64 Revision)
 {
     ActiveHttpRequest = FHttpModule::Get().CreateRequest();
-    ActiveHttpRequest->SetURL(EffectiveBaseURL + TEXT("/models/unload"));
+    ActiveHttpRequest->SetURL(EffectiveBaseURL + TEXT("/models/unload?wait=1"));
     ActiveHttpRequest->SetVerb(TEXT("POST"));
     ActiveHttpRequest->SetHeader(TEXT("Content-Type"), TEXT("application/json"));
     ActiveHttpRequest->SetContentAsString(FString::Printf(TEXT("{\"model\":\"%s\"}"), *ActiveModelId.ReplaceCharWithEscapedChar()));
@@ -1158,8 +1265,13 @@ void UTextGenLocalServiceSubsystem::RequestModelUnload(const uint64 Generation, 
                 FinishModelOperation(false, TEXT("llama.cpp model unload request failed."));
                 return;
             }
-            bWaitingForUnload = true;
-            StartReconcileTicker();
+            ActiveModelId.Reset();
+            if (Revision != DesiredRevision)
+            {
+                FinishModelOperation(true);
+                return;
+            }
+            RequestModelCatalogReload(Generation, Revision);
         });
     if (!ActiveHttpRequest->ProcessRequest())
     {
@@ -1233,7 +1345,7 @@ void UTextGenLocalServiceSubsystem::RequestModelLoad(const uint64 Generation, co
 
 void UTextGenLocalServiceSubsystem::RequestModelStatus(const uint64 Generation, const uint64 Revision)
 {
-    const FString WatchedModel = bWaitingForUnload ? ActiveModelId : OperationModelId;
+    const FString WatchedModel = OperationModelId;
     ActiveHttpRequest = FHttpModule::Get().CreateRequest();
     ActiveHttpRequest->SetURL(EffectiveBaseURL + TEXT("/models"));
     ActiveHttpRequest->SetVerb(TEXT("GET"));
@@ -1251,18 +1363,7 @@ void UTextGenLocalServiceSubsystem::RequestModelStatus(const uint64 Generation, 
                 FinishModelOperation(false, FString::Printf(TEXT("llama.cpp model '%s' failed to load."), *WatchedModel));
                 return;
             }
-            if (bWaitingForUnload && Status.Equals(TEXT("unloaded"), ESearchCase::IgnoreCase))
-            {
-                bWaitingForUnload = false;
-                ActiveModelId.Reset();
-                if (Revision != DesiredRevision)
-                {
-                    FinishModelOperation(true);
-                    return;
-                }
-                RequestModelCatalogReload(Generation, Revision);
-            }
-            else if (bWaitingForLoad && Status.Equals(TEXT("loaded"), ESearchCase::IgnoreCase))
+            if (bWaitingForLoad && Status.Equals(TEXT("loaded"), ESearchCase::IgnoreCase))
             {
                 bWaitingForLoad = false;
                 ActiveModelId = OperationModelId;
@@ -1303,7 +1404,6 @@ void UTextGenLocalServiceSubsystem::FinishModelOperation(const bool bSuccess, co
 {
     bModelOperationInFlight = false;
     bWaitingForLoad = false;
-    bWaitingForUnload = false;
     if (!bSuccess)
     {
         const FString FailureContext = RecentOutput.Num() > 0

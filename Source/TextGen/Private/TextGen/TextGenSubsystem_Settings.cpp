@@ -426,9 +426,10 @@ void UTextGenSubsystem::ReconcileManagedService(const bool bAllowStartWhenStoppe
     }
 
     const ETextGenLocalServiceState State = Service->GetState();
-    const bool bAlreadyManaged = State != ETextGenLocalServiceState::Stopped
-        && State != ETextGenLocalServiceState::Disabled;
-    if (bAllowStartWhenStopped || bAlreadyManaged)
+    const bool bAlreadyLoadedOrLoading = State != ETextGenLocalServiceState::Stopped
+        && State != ETextGenLocalServiceState::Disabled
+        && State != ETextGenLocalServiceState::Standby;
+    if (bAllowStartWhenStopped || bAlreadyLoadedOrLoading)
     {
         Service->StartManaged(LlamacppConfig, Error);
     }

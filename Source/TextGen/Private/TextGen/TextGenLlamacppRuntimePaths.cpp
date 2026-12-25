@@ -10,10 +10,10 @@ namespace TextGenLlamacppRuntimePaths
     {
         switch (Backend)
         {
-        case ETextGenLlamacppBackend::CUDA12: return TEXT("cuda-12.4");
+        case ETextGenLlamacppBackend::CUDA12: return TEXT("cuda-12");
         case ETextGenLlamacppBackend::Vulkan: return TEXT("vulkan");
         case ETextGenLlamacppBackend::CUDA13:
-        default: return TEXT("cuda-13.3");
+        default: return TEXT("cuda-13");
         }
     }
 

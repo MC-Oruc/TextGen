@@ -33,6 +33,14 @@ void FLlamacppProvider::BuildGenerateRequestData(const UTextGenSubsystem* Subsys
         Root->SetNumberField(TEXT("id_slot"), 0);
         Root->SetBoolField(TEXT("cache_prompt"), true);
         Root->SetStringField(TEXT("model"), GetRouterModelId());
+        if (Settings.TopK >= 0)
+        {
+            Root->SetNumberField(TEXT("top_k"), Settings.TopK);
+        }
+        if (Settings.RepetitionPenalty > 0.0f)
+        {
+            Root->SetNumberField(TEXT("repeat_penalty"), Settings.RepetitionPenalty);
+        }
         const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&OutBodyJson);
         FJsonSerializer::Serialize(Root.ToSharedRef(), Writer);
     }

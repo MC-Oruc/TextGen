@@ -18,6 +18,23 @@
 #include "TextGen/TextGenConversationCache.h"
 #include "TextGen/TextGenLog.h"
 
+namespace
+{
+    FString GetProviderUnavailableMessage(const ELLMProvider Provider)
+    {
+        switch (Provider)
+        {
+        case ELLMProvider::Llamacpp:
+            return TEXT("API not available. Please check the managed llama.cpp service.");
+        case ELLMProvider::OpenAI:
+            return TEXT("API not available. Please check OpenAI settings and connectivity.");
+        case ELLMProvider::KoboldCpp:
+        default:
+            return TEXT("API not available. Please check KoboldCpp server.");
+        }
+    }
+}
+
 const ITextGenProvider* UTextGenSubsystem::GetActiveProvider() const
 {
     switch (ActiveProvider)
@@ -403,7 +420,7 @@ void UTextGenSubsystem::BeginPendingConversationRestore(const uint64 Revision)
             return false;
         }
 
-        CheckpointFilename = TEXT("DefaultRestore.work");
+        CheckpointFilename = TEXT("DefaultRestore.work.bin");
         const FString WorkingPath = FPaths::Combine(
             FTextGenConversationCachePaths::GetProgressDirectory(), CheckpointFilename);
         IFileManager::Get().MakeDirectory(*FPaths::GetPath(WorkingPath), true);
@@ -649,9 +666,7 @@ bool UTextGenSubsystem::GetTokenCountInternal(const FString& Text)
 {
     if (!bIsAPIAvailable)
     {
-        LastErrorMessage = ActiveProvider == ELLMProvider::KoboldCpp
-            ? TEXT("API not available. Please check KoboldCpp server.")
-            : TEXT("API not available. Please check OpenAI settings and connectivity.");
+        LastErrorMessage = GetProviderUnavailableMessage(ActiveProvider);
         UE_LOG(LogTextGenAPI, Warning, TEXT("%s"), *LastErrorMessage);
         return false;
     }
@@ -682,9 +697,7 @@ bool UTextGenSubsystem::GetVersionInternal()
 {
     if (!bIsAPIAvailable)
     {
-        LastErrorMessage = ActiveProvider == ELLMProvider::KoboldCpp
-            ? TEXT("API not available. Please check KoboldCpp server.")
-            : TEXT("API not available. Please check OpenAI settings and connectivity.");
+        LastErrorMessage = GetProviderUnavailableMessage(ActiveProvider);
         UE_LOG(LogTextGenAPI, Warning, TEXT("%s"), *LastErrorMessage);
         return false;
     }
@@ -706,9 +719,7 @@ bool UTextGenSubsystem::GetMaxContextLengthInternal()
 {
     if (!bIsAPIAvailable)
     {
-        LastErrorMessage = ActiveProvider == ELLMProvider::KoboldCpp
-            ? TEXT("API not available. Please check KoboldCpp server.")
-            : TEXT("API not available. Please check OpenAI settings and connectivity.");
+        LastErrorMessage = GetProviderUnavailableMessage(ActiveProvider);
         UE_LOG(LogTextGenAPI, Warning, TEXT("%s"), *LastErrorMessage);
         return false;
     }
@@ -1187,4 +1198,66 @@ void UTextGenSubsystem::SetInteractiveSessionActive(const UObject* WorldContext,
             && !Subsystem->LlamacppConfig.bManagedDisabled;
         Service->SetInteractiveWorkloadActive(bUseInteractivePriority);
     }
+}
+
+bool UTextGenSubsystem::WarmupLocalModel(const UObject* WorldContext, FString& OutErrorMessage)
+{
+    OutErrorMessage.Reset();
+    UTextGenSubsystem* Subsystem = GetTextGenSubsystem(WorldContext);
+    if (!Subsystem)
+    {
+        OutErrorMessage = TEXT("Failed to get TextGen Subsystem");
+        return false;
+    }
+    Subsystem->EnsureProfilesLoaded();
+    if (Subsystem->ActiveProvider != ELLMProvider::Llamacpp)
+    {
+        return true;
+    }
+    if (Subsystem->LlamacppConfig.bManagedDisabled)
+    {
+        OutErrorMessage = TEXT("Managed llama.cpp is disabled by the active profile.");
+        return false;
+    }
+    UTextGenLocalServiceSubsystem* Service = GEngine
+        ? GEngine->GetEngineSubsystem<UTextGenLocalServiceSubsystem>() : nullptr;
+    if (!Service)
+    {
+        OutErrorMessage = TEXT("Managed llama.cpp service is unavailable.");
+        return false;
+    }
+    return Service->StartManaged(Subsystem->LlamacppConfig, OutErrorMessage);
+}
+
+bool UTextGenSubsystem::UnloadLocalModel(const UObject* WorldContext, FString& OutErrorMessage)
+{
+    OutErrorMessage.Reset();
+    UTextGenSubsystem* Subsystem = GetTextGenSubsystem(WorldContext);
+    if (!Subsystem)
+    {
+        OutErrorMessage = TEXT("Failed to get TextGen Subsystem");
+        return false;
+    }
+    if (Subsystem->ActiveProvider != ELLMProvider::Llamacpp)
+    {
+        return true;
+    }
+    if (HasActiveWorkload(WorldContext))
+    {
+        OutErrorMessage = TEXT("Cannot unload llama.cpp model while a conversation workload is active.");
+        return false;
+    }
+    UTextGenLocalServiceSubsystem* Service = GEngine
+        ? GEngine->GetEngineSubsystem<UTextGenLocalServiceSubsystem>() : nullptr;
+    if (!Service)
+    {
+        OutErrorMessage = TEXT("Managed llama.cpp service is unavailable.");
+        return false;
+    }
+    Subsystem->InvalidateConversationCommits();
+    Subsystem->PreparedCacheKey.Reset();
+    Subsystem->PreparedModelId.Reset();
+    Subsystem->PreparedSlotPreference = ETextGenConversationSlotPreference::None;
+    Subsystem->bIsAPIAvailable = false;
+    return Service->UnloadManagedModel(OutErrorMessage);
 }
