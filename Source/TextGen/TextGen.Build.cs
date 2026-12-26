@@ -150,7 +150,7 @@ public class TextGen : ModuleRules
         string EscapedDest = TempArchive.Replace("'", "''");
         string Script =
             $"Add-Type -AssemblyName System.IO.Compression.FileSystem; " +
-            $"[System.IO.Compression.ZipFile]::CreateFromDirectory('{EscapedSource}', '{EscapedDest}', [System.IO.Compression.CompressionLevel]::SmallestSize, $false)";
+            $"[System.IO.Compression.ZipFile]::CreateFromDirectory('{EscapedSource}', '{EscapedDest}', [System.IO.Compression.CompressionLevel]::Optimal, $false)";
 
         using Process ZipProcess = new Process();
         ZipProcess.StartInfo = new ProcessStartInfo
