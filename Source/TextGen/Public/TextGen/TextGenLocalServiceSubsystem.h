@@ -84,6 +84,12 @@ public:
 
 private:
     void SetState(ETextGenLocalServiceState NewState, const FString& Error = FString());
+    bool FlushStateNotifications(float DeltaTime);
+    FTSTicker::FDelegateHandle StateNotificationTicker;
+    TArray<ETextGenLocalServiceState> PendingNotifications;
+#if WITH_DEV_AUTOMATION_TESTS
+    friend class FTextGenPostLoadNotifications;
+#endif
     bool ResolveExecutable(const FTextGenLlamacppConfig& Config, FString& OutExecutable, FString& OutTag,
         ETextGenLlamacppBackend& OutBackend, FString& OutDevice, FString& OutDeviceName,
         int32& OutDeviceMemoryMiB, FString& OutError) const;

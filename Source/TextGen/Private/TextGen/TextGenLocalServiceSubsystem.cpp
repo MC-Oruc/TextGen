@@ -1,6 +1,7 @@
 #include "TextGen/TextGenLocalServiceSubsystem.h"
 
 #include "Engine/Engine.h"
+#include "UObject/UObjectThreadContext.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "HAL/FileManager.h"
@@ -175,6 +176,9 @@ void UTextGenLocalServiceSubsystem::Deinitialize()
     bAutoStandbyAfterLoad = false;
     ++LifecycleGeneration;
     StopReconcileTicker();
+    FTSTicker::RemoveTicker(StateNotificationTicker);
+    StateNotificationTicker.Reset();
+    PendingNotifications.Reset();
     CancelHttpRequest();
     if (UProcessRuntimeSubsystem* ProcessRuntime = GEngine ? GEngine->GetEngineSubsystem<UProcessRuntimeSubsystem>() : nullptr)
     {
@@ -777,11 +781,40 @@ void UTextGenLocalServiceSubsystem::SetState(const ETextGenLocalServiceState New
     if (State != NewState)
     {
         State = NewState;
-        OnStateChanged.Broadcast(State);
+        // MoviePlayer pumps HTTP during synchronous PostLoad. Script delegates cannot run there.
+        if (FUObjectThreadContext::Get().IsRoutingPostLoad || StateNotificationTicker.IsValid())
+        {
+            PendingNotifications.Add(NewState);
+            if (!StateNotificationTicker.IsValid())
+            {
+                StateNotificationTicker = FTSTicker::GetCoreTicker().AddTicker(
+                    FTickerDelegate::CreateUObject(this, &ThisClass::FlushStateNotifications));
+            }
+            return;
+        }
+        OnStateChanged.Broadcast(NewState);
     }
 #if WITH_EDITOR
     HandleDefaultCacheServiceState(NewState);
 #endif
+}
+
+bool UTextGenLocalServiceSubsystem::FlushStateNotifications(float)
+{
+    if (FUObjectThreadContext::Get().IsRoutingPostLoad) return true;
+
+    // Keep the ticker registered through dispatch so a reentrant transition stays ordered.
+    auto Batch = MoveTemp(PendingNotifications);
+    for (const auto Change : Batch)
+    {
+        OnStateChanged.Broadcast(Change);
+#if WITH_EDITOR
+        HandleDefaultCacheServiceState(Change);
+#endif
+    }
+    if (!PendingNotifications.IsEmpty()) return true;
+    StateNotificationTicker.Reset();
+    return false;
 }
 
 bool UTextGenLocalServiceSubsystem::ResolveExecutable(const FTextGenLlamacppConfig& Config, FString& OutExecutable,
