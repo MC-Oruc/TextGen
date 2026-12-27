@@ -697,15 +697,18 @@ bool FTextGenExecutionWorkloadTest::RunTest(const FString&)
     auto* Subsystem = GI->GetSubsystem<UTextGenSubsystem>();
     if (!TestNotNull(TEXT("TextGen exists"), Subsystem)) return false;
     const FString Profile = UTextGenSubsystem::CreateProviderProfile(GI, TEXT("ExecutionTest"), ELLMProvider::OpenAI);
-    UTextGenSubsystem::SetActiveProfile(GI, Profile);
+    // Configure an inactive profile so this placement test never probes a live endpoint.
+    const FString Previous = UTextGenSubsystem::GetActiveProfileId(GI);
     bool bFound = false;
     auto Config = UTextGenSubsystem::GetOpenAIProfileConfig(GI, Profile, bFound);
+    if (!TestTrue(TEXT("Workload profile exists"), bFound)) return false;
     Config.BaseURL = TEXT("http://127.0.0.1:8780");
     Config.bUsesLocalGPU = false;
-    UTextGenSubsystem::SetOpenAIProfileConfig(GI, Profile, Config);
+    if (!UTextGenSubsystem::SetOpenAIProfileConfig(GI, Profile, Config) || !Subsystem->ApplyProfileById(Profile)) return false;
     TestFalse(TEXT("Loopback does not imply GPU execution"), UTextGenSubsystem::UsesLocalGPU(GI));
+    if (!Subsystem->ApplyProfileById(Previous)) return false;
     Config.bUsesLocalGPU = true;
-    UTextGenSubsystem::SetOpenAIProfileConfig(GI, Profile, Config);
+    if (!UTextGenSubsystem::SetOpenAIProfileConfig(GI, Profile, Config) || !Subsystem->ApplyProfileById(Profile)) return false;
     TestTrue(TEXT("Execution placement follows the explicit profile contract"), UTextGenSubsystem::UsesLocalGPU(GI));
     const auto* Saved = Cast<UTextGenSettingsSaveGame>(UGameplayStatics::LoadGameFromSlot(
         TextGenSettingsTestSlotName, TextGenSettingsTestUserIndex));
