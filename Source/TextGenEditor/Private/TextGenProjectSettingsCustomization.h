@@ -1,6 +1,7 @@
 #pragma once
 
 #include "IDetailCustomization.h"
+#include "Input/Reply.h"
 
 class FTextGenProjectSettingsCustomization final : public IDetailCustomization
 {

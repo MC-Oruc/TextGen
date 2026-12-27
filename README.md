@@ -37,8 +37,12 @@ Project model ownership stays in `Config/DefaultGame.ini`; the plugin defaults l
 
 ## Managed llama.cpp contract
 
+- On Windows, one named kernel object reserves managed inference across Editor, PIE, games and tests before device probing. Restart waits for the previous router to stop. Different ports and runtime directories share the same reservation.
+- One router may own one model worker. TextGen refuses to start or load alongside an unrelated `llama-server.exe`. Process checks run at startup and model load boundaries. Independently launched servers can bypass the reservation after a model has loaded.
+- Use the managed service for benchmarks. Never start a second standalone model alongside the game. The ServerOwnership automation test uses no model.
+
 - Managed binaries are downloaded Win64 x64 accelerator builds. The default is CUDA 13.3; CUDA 12.4 and Vulkan are selectable alternatives. Each accelerator build can execute the mandatory CPU safety mode without a separate CPU archive.
-- Backend capability is probed from `llama-server --list-devices`. Auto placement starts with dense tensors and the shared expert on the GPU while routed sparse experts remain on the CPU. A device below the 4 GB class starts in CPU mode. Memory-allocation failure degrades monotonically to dense-only GPU and then full CPU, and the safe result is remembered for the same model, device, runtime, context, and KV configuration.
+- Backend capability is probed from `llama-server --list-devices`. Auto placement starts with dense tensors and the shared expert on the GPU while routed sparse experts remain on the CPU. Auto mode starts on CPU if either total or currently free device memory reported at configuration time is below 3840 MiB. This threshold is a placement policy, not a guarantee that a model fits. Explicit placement overrides Auto. Memory-allocation failure degrades monotonically to dense-only GPU and then full CPU, and the safe result is remembered for the same model, device, runtime, context, and KV configuration.
 - TextGen launches the selected installed `llama-server.exe` as a model-less router bound to `127.0.0.1`. llama.cpp API keys, external llama URLs and raw process arguments are not supported.
 - Editor lifecycle is `EditorSession`, `PIESession` or `Manual`. Packaged games reconcile only after the persisted active profile is loaded, so llama.cpp starts only when the active provider is llama.cpp and managed runtime is enabled.
 - Full process output is written through `LogTextGenAPI`; the service retains the latest 200 lines for UI diagnostics.

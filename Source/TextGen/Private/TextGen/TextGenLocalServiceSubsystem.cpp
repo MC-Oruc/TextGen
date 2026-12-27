@@ -22,6 +22,7 @@
 #include "TextGen/TextGenLog.h"
 #include "TextGen/TextGenProjectSettings.h"
 #include "TextGenLlamacppRuntimePaths.h"
+#include "TextGenServerLease.h"
 
 namespace
 {
@@ -51,7 +52,7 @@ namespace
     }
 
     bool ProbeBackendExecutable(const FString& Executable, const ETextGenLlamacppBackend Backend,
-        FString& OutDeviceId, FString& OutDeviceName, int32& OutMemoryMiB)
+        FString& OutDeviceId, FString& OutDeviceName, int32& OutMemoryMiB, int32& OutFreeMiB)
     {
         int32 ReturnCode = -1;
         FString StandardOutput;
@@ -63,7 +64,7 @@ namespace
         }
 
         const FString Prefix = BackendDevicePrefix(Backend);
-        const FRegexPattern Pattern(TEXT("(?m)^\\s*(CUDA[0-9]+|Vulkan[0-9]+):\\s*(.+?)\\s*\\(([0-9]+) MiB,"));
+        const FRegexPattern Pattern(TEXT("(?m)^\\s*(CUDA[0-9]+|Vulkan[0-9]+):\\s*(.+?)\\s*\\(([0-9]+) MiB,\\s*([0-9]+) MiB free"));
         FRegexMatcher Matcher(Pattern, StandardOutput + TEXT("\n") + StandardError);
         bool bFound = false;
         bool bBestIsIntegratedIntel = true;
@@ -83,6 +84,7 @@ namespace
                 OutDeviceId = DeviceId;
                 OutDeviceName = DeviceName;
                 OutMemoryMiB = MemoryMiB;
+                OutFreeMiB = FCString::Atoi(*Matcher.GetCaptureGroup(4));
                 bBestIsIntegratedIntel = bIntegratedIntel;
                 bFound = true;
             }
@@ -190,6 +192,7 @@ void UTextGenLocalServiceSubsystem::Deinitialize()
             ProcessRuntime->StopProcess(ManagedTextGenProcessId, Ignored);
         }
     }
+    ReleaseServerOwnership();
     Super::Deinitialize();
 }
 
@@ -224,6 +227,7 @@ bool UTextGenLocalServiceSubsystem::StartManaged(const FTextGenLlamacppConfig& C
     bAutoStandbyAfterLoad = false;
     ++DesiredRevision;
     ReconcileDesiredState();
+    if (State == ETextGenLocalServiceState::Failed) OutError = LastError;
     return State != ETextGenLocalServiceState::Failed;
 #endif
 }
@@ -242,11 +246,13 @@ bool UTextGenLocalServiceSubsystem::StopManaged(FString& OutError)
     ActiveModelId.Reset();
     CancelHttpRequest();
     StopReconcileTicker();
+    OwnershipWaitDeadlineSeconds = 0.0;
     bStopping = true;
     UProcessRuntimeSubsystem* ProcessRuntime = GEngine ? GEngine->GetEngineSubsystem<UProcessRuntimeSubsystem>() : nullptr;
     if (!ProcessRuntime || !ProcessRuntime->IsOwnedProcess(ManagedTextGenProcessId))
     {
         bStopping = false;
+        ReleaseServerOwnership();
         SetState(ETextGenLocalServiceState::Stopped);
         OutError.Reset();
         return true;
@@ -255,6 +261,7 @@ bool UTextGenLocalServiceSubsystem::StopManaged(FString& OutError)
     if (!ProcessRuntime->GetStatus(ManagedTextGenProcessId, Status) || !Status.IsActive())
     {
         bStopping = false;
+        ReleaseServerOwnership();
         SetState(ETextGenLocalServiceState::Stopped);
         return true;
     }
@@ -277,12 +284,6 @@ bool UTextGenLocalServiceSubsystem::RestartManaged(const FTextGenLlamacppConfig&
         SetState(Config.bManagedDisabled ? ETextGenLocalServiceState::Disabled : ETextGenLocalServiceState::Failed, OutError);
         return false;
     }
-    if (!PublishModelPreset(DesiredConfig, DesiredModelPath, DesiredModelId, EffectivePlacement, OutError))
-    {
-        SetState(ETextGenLocalServiceState::Failed, OutError);
-        return false;
-    }
-
     bDesiredRunning = true;
     bDesiredModelLoaded = true;
     bAutoStandbyAfterLoad = false;
@@ -293,29 +294,9 @@ bool UTextGenLocalServiceSubsystem::RestartManaged(const FTextGenLlamacppConfig&
     bModelOperationInFlight = false;
     ActiveModelId.Reset();
 
-    FManagedProcessSpec Spec;
-    Spec.ExecutablePath = Executable;
-    Spec.WorkingDirectory = FPaths::GetPath(Executable);
-    Spec.Arguments = BuildRouterArguments(PresetPath, SlotPath, DesiredConfig.Port);
-    Spec.bHidden = true;
-    Spec.bCaptureOutput = true;
-    Spec.Priority = bInteractiveWorkloadActive
-        ? EManagedProcessPriority::Normal
-        : EManagedProcessPriority::BelowNormal;
-    Spec.MaxRecentOutputLines = 200;
-
-    StartupBeganSeconds = FPlatformTime::Seconds();
-    bStopping = false;
-    SetState(ETextGenLocalServiceState::Starting);
-
-    UProcessRuntimeSubsystem* ProcessRuntime = GEngine ? GEngine->GetEngineSubsystem<UProcessRuntimeSubsystem>() : nullptr;
-    if (!ProcessRuntime || !ProcessRuntime->RestartProcess(ManagedTextGenProcessId, Spec, OutError))
-    {
-        SetState(ETextGenLocalServiceState::Failed, OutError);
-        return false;
-    }
-    StartReconcileTicker();
-    return true;
+    ReconcileDesiredState(true);
+    if (State == ETextGenLocalServiceState::Failed) OutError = LastError;
+    return State != ETextGenLocalServiceState::Failed;
 }
 
 bool UTextGenLocalServiceSubsystem::PrewarmToStandby(const FTextGenLlamacppConfig& Config, FString& OutError)
@@ -770,6 +751,10 @@ void UTextGenLocalServiceSubsystem::CompleteDefaultCacheGeneration(
 
 void UTextGenLocalServiceSubsystem::SetState(const ETextGenLocalServiceState NewState, const FString& Error)
 {
+    if (!RouterPid && !bStopping && (NewState == ETextGenLocalServiceState::Failed || NewState == ETextGenLocalServiceState::Disabled))
+    {
+        ReleaseServerOwnership();
+    }
     if (!Error.IsEmpty())
     {
         LastError = Error;
@@ -819,7 +804,7 @@ bool UTextGenLocalServiceSubsystem::FlushStateNotifications(float)
 
 bool UTextGenLocalServiceSubsystem::ResolveExecutable(const FTextGenLlamacppConfig& Config, FString& OutExecutable,
     FString& OutTag, ETextGenLlamacppBackend& OutBackend, FString& OutDevice, FString& OutDeviceName,
-    int32& OutDeviceMemoryMiB, FString& OutError) const
+    int32& OutDeviceMemoryMiB, int32& OutFreeMiB, FString& OutError) const
 {
     OutTag = Config.RuntimeTag;
     if (OutTag.IsEmpty())
@@ -855,7 +840,7 @@ bool UTextGenLocalServiceSubsystem::ResolveExecutable(const FTextGenLlamacppConf
         FString DeviceId;
         FString DeviceName;
         int32 DeviceMemoryMiB = 0;
-        if (ProbeBackendExecutable(Candidate, Backend, DeviceId, DeviceName, DeviceMemoryMiB))
+        if (ProbeBackendExecutable(Candidate, Backend, DeviceId, DeviceName, DeviceMemoryMiB, OutFreeMiB))
         {
             OutExecutable = Candidate;
             OutBackend = Backend;
@@ -911,8 +896,10 @@ bool UTextGenLocalServiceSubsystem::PrepareDesiredConfig(const FTextGenLlamacppC
     FString RuntimeTag;
     FString ModelPath;
     FString DeviceName;
+    if (!bStopping && !CheckServerOwnership(OutError)) return false;
+    int32 FreeMiB = 0;
     if (!ResolveExecutable(Config, OutExecutable, RuntimeTag, DesiredBackend, DesiredDevice, DeviceName,
-            DesiredDeviceMemoryMiB, OutError)
+            DesiredDeviceMemoryMiB, FreeMiB, OutError)
         || !ResolveModelPath(Config.ModelPath, ModelPath, OutError))
     {
         return false;
@@ -936,7 +923,7 @@ bool UTextGenLocalServiceSubsystem::PrepareDesiredConfig(const FTextGenLlamacppC
     EffectivePlacement.DeviceName = DeviceName;
     EffectivePlacement.DeviceMemoryMiB = DesiredDeviceMemoryMiB;
     EffectivePlacement.EffectiveOffloadMode = ResolveInitialOffloadMode(
-        DesiredConfig, DesiredFallbackKey, DesiredDeviceMemoryMiB);
+        DesiredConfig, DesiredFallbackKey, FMath::Min(DesiredDeviceMemoryMiB, FreeMiB));
     EffectivePlacement.OffloadedLayerCount = -1;
     EffectivePlacement.TotalLayerCount = -1;
     EffectivePlacement.FallbackReason.Reset();
@@ -1138,7 +1125,7 @@ FString UTextGenLocalServiceSubsystem::BuildModelId(const FString& ModelPath) co
     return Id.IsEmpty() ? TEXT("local-model") : Id;
 }
 
-void UTextGenLocalServiceSubsystem::ReconcileDesiredState()
+void UTextGenLocalServiceSubsystem::ReconcileDesiredState(bool bForceRestart)
 {
     if (!bDesiredRunning || bModelOperationInFlight || bStopping)
     {
@@ -1157,9 +1144,38 @@ void UTextGenLocalServiceSubsystem::ReconcileDesiredState()
     const bool bParentConfigChanged = bProcessActive
         && (!ActiveRuntimeTag.Equals(DesiredRuntimeTag, ESearchCase::CaseSensitive)
             || ActiveBackend != DesiredBackend || ActiveConfig.Port != DesiredConfig.Port);
-    if (!bProcessActive || bParentConfigChanged)
+    if (bProcessActive && (bForceRestart || bParentConfigChanged))
+    {
+        ++LifecycleGeneration;
+        CancelHttpRequest();
+        StopReconcileTicker();
+        bRouterReady = false;
+        bStopping = true;
+        FString Error;
+        SetState(ETextGenLocalServiceState::Stopping);
+        if (!ProcessRuntime->StopProcess(ManagedTextGenProcessId, Error))
+        {
+            bStopping = false;
+            SetState(ETextGenLocalServiceState::Failed, Error);
+        }
+        return;
+    }
+    if (!bProcessActive)
     {
         FString Error;
+        if (!CheckServerOwnership(Error))
+        {
+            if (OwnershipWaitDeadlineSeconds > 0.0 && FPlatformTime::Seconds() < OwnershipWaitDeadlineSeconds)
+            {
+                StartReconcileTicker();
+                return;
+            }
+            OwnershipWaitDeadlineSeconds = 0.0;
+            StopReconcileTicker();
+            SetState(ETextGenLocalServiceState::Failed, Error);
+            return;
+        }
+        OwnershipWaitDeadlineSeconds = 0.0;
         if (!PublishModelPreset(DesiredConfig, DesiredModelPath, DesiredModelId, EffectivePlacement, Error))
         {
             SetState(ETextGenLocalServiceState::Failed, Error);
@@ -1188,9 +1204,7 @@ void UTextGenLocalServiceSubsystem::ReconcileDesiredState()
         EffectiveCommandLine = FString::Printf(TEXT("%s %s"), *DesiredExecutable, *Arguments);
         StartupBeganSeconds = FPlatformTime::Seconds();
         SetState(ETextGenLocalServiceState::Starting);
-        const bool bStarted = bProcessActive
-            ? ProcessRuntime->RestartProcess(ManagedTextGenProcessId, Spec, Error)
-            : ProcessRuntime->StartProcess(ManagedTextGenProcessId, Spec, Error);
+        const bool bStarted = ProcessRuntime->StartProcess(ManagedTextGenProcessId, Spec, Error);
         if (!bStarted)
         {
             SetState(ETextGenLocalServiceState::Failed, Error);
@@ -1266,6 +1280,11 @@ bool UTextGenLocalServiceSubsystem::TickReconcile(float)
     }
     if (!ActiveHttpRequest.IsValid())
     {
+        if (OwnershipWaitDeadlineSeconds > 0.0)
+        {
+            ReconcileDesiredState();
+            return true;
+        }
         if (!bRouterReady)
         {
             RequestRouterHealth(LifecycleGeneration);
@@ -1399,6 +1418,12 @@ void UTextGenLocalServiceSubsystem::RequestModelCatalogReload(const uint64 Gener
 
 void UTextGenLocalServiceSubsystem::RequestModelLoad(const uint64 Generation, const uint64 Revision)
 {
+    FString Error;
+    if (!RouterPid || !CheckServerOwnership(Error))
+    {
+        FinishModelOperation(false, Error.IsEmpty() ? TEXT("No owned llama.cpp router.") : Error);
+        return;
+    }
     ActiveHttpRequest = FHttpModule::Get().CreateRequest();
     ActiveHttpRequest->SetURL(EffectiveBaseURL + TEXT("/models/load"));
     ActiveHttpRequest->SetVerb(TEXT("POST"));
@@ -1523,6 +1548,16 @@ void UTextGenLocalServiceSubsystem::HandleProcessState(const FManagedProcessId& 
     {
         return;
     }
+    if (Status.State == EManagedProcessState::Running)
+    {
+        RouterPid = Status.NativeProcessId;
+        return;
+    }
+    if (!Status.IsActive())
+    {
+        RouterPid = 0;
+        if (!bDesiredRunning) ReleaseServerOwnership();
+    }
     if (Status.State == EManagedProcessState::Failed || (Status.State == EManagedProcessState::Exited && !bStopping))
     {
         CancelHttpRequest();
@@ -1552,11 +1587,14 @@ void UTextGenLocalServiceSubsystem::HandleProcessState(const FManagedProcessId& 
         bStopping = false;
         if (bDesiredRunning)
         {
+            OwnershipWaitDeadlineSeconds = FPlatformTime::Seconds() + 15.0;
+            StartupBeganSeconds = FPlatformTime::Seconds();
             SetState(ETextGenLocalServiceState::Starting);
             ReconcileDesiredState();
         }
         else
         {
+            OwnershipWaitDeadlineSeconds = 0.0;
             SetState(ETextGenLocalServiceState::Stopped);
         }
     }
@@ -1581,4 +1619,17 @@ void UTextGenLocalServiceSubsystem::HandleProcessOutput(const FManagedProcessId&
         EffectivePlacement.TotalLayerCount = FCString::Atoi(*OffloadMatcher.GetCaptureGroup(2));
     }
     OnOutput.Broadcast(OutputLine);
+}
+
+bool UTextGenLocalServiceSubsystem::CheckServerOwnership(FString& OutError)
+{
+    if (!ServerLease) ServerLease = MakeShared<FTextGenServerLease>();
+    return ServerLease->TryAcquire(RouterPid, OutError);
+}
+
+void UTextGenLocalServiceSubsystem::ReleaseServerOwnership()
+{
+    ServerLease.Reset();
+    RouterPid = 0;
+    OwnershipWaitDeadlineSeconds = 0.0;
 }

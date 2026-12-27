@@ -92,7 +92,7 @@ private:
 #endif
     bool ResolveExecutable(const FTextGenLlamacppConfig& Config, FString& OutExecutable, FString& OutTag,
         ETextGenLlamacppBackend& OutBackend, FString& OutDevice, FString& OutDeviceName,
-        int32& OutDeviceMemoryMiB, FString& OutError) const;
+        int32& OutDeviceMemoryMiB, int32& OutFreeMiB, FString& OutError) const;
     bool ResolveModelPath(const FString& ConfiguredPath, FString& OutModelPath, FString& OutError) const;
     bool PrepareDesiredConfig(const FTextGenLlamacppConfig& Config, FString& OutExecutable, FString& OutError);
     bool PublishModelPreset(const FTextGenLlamacppConfig& Config, const FString& ModelPath, const FString& ModelId,
@@ -108,7 +108,7 @@ private:
     bool TickReconcile(float DeltaSeconds);
     void StartReconcileTicker();
     void StopReconcileTicker();
-    void ReconcileDesiredState();
+    void ReconcileDesiredState(bool bForceRestart = false);
     void RequestRouterHealth(uint64 Generation);
     void RequestModelUnload(uint64 Generation, uint64 Revision);
     void RequestModelCatalogReload(uint64 Generation, uint64 Revision);
@@ -189,6 +189,11 @@ private:
     bool bModelOperationInFlight = false;
     bool bWaitingForLoad = false;
     bool bStopping = false;
+    double OwnershipWaitDeadlineSeconds = 0.0;
+    TSharedPtr<class FTextGenServerLease> ServerLease;
+    uint32 RouterPid = 0;
+    bool CheckServerOwnership(FString& OutError);
+    void ReleaseServerOwnership();
     bool bInteractiveWorkloadActive = false;
     FDelegateHandle ProcessStateHandle;
     FDelegateHandle ProcessOutputHandle;
